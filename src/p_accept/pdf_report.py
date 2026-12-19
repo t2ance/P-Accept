@@ -71,6 +71,20 @@ def _find_chrome_binary() -> str | None:
                 path = Path(os.environ[root]) / exe
                 if path.is_file():
                     return str(path)
+    # Fallback: discover Playwright-managed Chromium binaries on Linux/macOS
+    pw_root = Path.home() / ".cache" / "ms-playwright"
+    if pw_root.is_dir():
+        pw_bins = sorted(
+            [
+                *pw_root.glob("chromium-*/chrome-linux64/chrome"),
+                *pw_root.glob("chromium-*/chrome-linux/chrome"),
+                *pw_root.glob("chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium"),
+            ],
+            reverse=True,
+        )
+        for p in pw_bins:
+            if p.is_file():
+                return str(p)
     return None
 
 
@@ -192,6 +206,8 @@ def _extract_normalized_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         "dossier": dos,
         "audit": audit,
         "oral": payload.get("oral_comparison") or {},
+        "consistency_audit": payload.get("consistency_audit") or {},
+        "multi_year": payload.get("multi_year_comparison") or {},
         "recency_offset": float(cal.get("recency_logit_offset") or 0.0),
     }
 
@@ -244,6 +260,111 @@ _ZH_FLAW_LABELS = {
     "major": "较大风险",
     "fatal": "致命缺陷",
 }
+
+_PW_DIM_SHORT_EN = {
+    "novelty": "Nov",
+    "methodology": "Meth",
+    "experiments": "Exp",
+    "significance": "Sig",
+    "clarity": "Clar",
+    "overall": "All",
+}
+_PW_DIM_SHORT_ZH = {
+    "novelty": "创新",
+    "methodology": "方法",
+    "experiments": "实验",
+    "significance": "重要",
+    "clarity": "写作",
+    "overall": "综合",
+}
+_CONTRIB_TYPE_EN = {
+    "empirical_study": "Empirical",
+    "benchmark_dataset": "Benchmark",
+    "algorithm_method": "Method",
+    "theory": "Theory",
+    "system_infra": "System",
+    "survey_position": "Survey",
+}
+_CONTRIB_TYPE_ZH = {
+    "empirical_study": "实证",
+    "benchmark_dataset": "基准",
+    "algorithm_method": "方法",
+    "theory": "理论",
+    "system_infra": "系统",
+    "survey_position": "综述",
+}
+
+
+def _render_pw_dim_strip_html(dim_means: dict[str, Any], *, zh: bool) -> str:
+    if not dim_means:
+        return ""
+    lbl_map = _PW_DIM_SHORT_ZH if zh else _PW_DIM_SHORT_EN
+    cells = []
+    for k in ("novelty", "methodology", "experiments", "significance", "clarity", "overall"):
+        if k not in dim_means:
+            continue
+        v = float(dim_means[k])
+        col = INK["green"] if v > 0.15 else (INK["crimson"] if v < -0.15 else INK["muted"])
+        cells.append(
+            f'<div class="pw-dim-chip"><span>{html.escape(lbl_map[k])}</span>'
+            f'<strong style="color:{col};">{v:+.2f}</strong></div>'
+        )
+    if not cells:
+        return ""
+    hdr = "六维两两平均优势 ([-3, +3])" if zh else "Mean 6-Dimension Pairwise Margins ([-3, +3])"
+    return f'<div class="pw-dim-head">{html.escape(hdr)}</div><div class="pw-dim-strip">{"".join(cells)}</div>'
+
+
+def _render_consistency_audit_html(ca: dict[str, Any], *, zh: bool) -> str:
+    if not ca or ca.get("status") != "audited":
+        return ""
+    ra = ca.get("ranking_agreement")
+    sp = ca.get("spearman_rank_vs_margin")
+    sw = ca.get("swap_consistency_rate")
+    msd = ca.get("mean_swap_margin_diff")
+    n_dec = int(ca.get("n_decisive") or 0)
+    n_ag = int(ca.get("n_agree") or 0)
+    ra_s = f"{ra*100:.0f}% ({n_ag}/{n_dec})" if ra is not None else "—"
+    sp_s = f"{sp:+.2f}" if sp is not None else "—"
+    sw_s = f"{float(sw)*100:.0f}%" if sw is not None else "—"
+    msd_s = f"{float(msd):.2f}" if msd is not None else "—"
+    if zh:
+        metrics_html = (
+            f'<div class="audit-strip">'
+            f'<span>排序一致率 <strong>{html.escape(ra_s)}</strong></span>'
+            f'<span>Spearman ρ <strong>{html.escape(sp_s)}</strong></span>'
+            f'<span>换位一致率 <strong>{html.escape(sw_s)}</strong></span>'
+            f'<span>平均换位分差 <strong>{html.escape(msd_s)}</strong></span>'
+            f'</div>'
+        )
+    else:
+        metrics_html = (
+            f'<div class="audit-strip">'
+            f'<span>Ranking Agreement <strong>{html.escape(ra_s)}</strong></span>'
+            f'<span>Spearman ρ <strong>{html.escape(sp_s)}</strong></span>'
+            f'<span>Swap Consistency <strong>{html.escape(sw_s)}</strong></span>'
+            f'<span>Mean Swap Diff <strong>{html.escape(msd_s)}</strong></span>'
+            f'</div>'
+        )
+    conflicts = ca.get("conflicts") or []
+    if not conflicts:
+        ok_txt = "Listwise 排序与全量 Pairwise 裁决完全一致，无冲突对。" if zh else "No conflicts detected between Listwise ranking and direct Pairwise duels."
+        return f'<div class="audit-box">{metrics_html}<p class="audit-ok">{html.escape(ok_txt)}</p></div>'
+    items = []
+    for c in conflicts[:4]:
+        c_title = html.escape(_clean_peer_name(str(c.get("ref_title") or c.get("ref_key") or "")))
+        ctype = str(c.get("conflict_type") or "")
+        if zh:
+            ct_lbl = {"listwise_pairwise_mismatch": "排序冲突", "order_flip_tie": "换位反转", "margin_instability": "幅值波动"}.get(ctype, ctype)
+        else:
+            ct_lbl = {"listwise_pairwise_mismatch": "Rank-Duel Mismatch", "order_flip_tie": "Order-Flip Tie", "margin_instability": "Margin Spread"}.get(ctype, ctype)
+        exp = html.escape(str(c.get("adjudication_explanation") or c.get("verdict_reason") or "").strip())
+        items.append(
+            f'<li><strong>{c_title}</strong> <span class="audit-tag">[{html.escape(ct_lbl)}]</span>：{exp}</li>'
+            if zh
+            else f'<li><strong>{c_title}</strong> <span class="audit-tag">[{html.escape(ct_lbl)}]</span>: {exp}</li>'
+        )
+    return f'<div class="audit-box">{metrics_html}<ul class="audit-conflicts">{"".join(items)}</ul></div>'
 
 
 def _render_positioning_scurve_svg(
@@ -844,7 +965,8 @@ def _oral_stage2_html(
                 f'<tr><td>{rtitle}</td><td>{html.escape(rtier)}</td>'
                 f'<td>{order_margins(duel)}</td><td style="color:{res_col};">{res_lbl}</td></tr>'
             )
-        duel_html = f'<table class="oral-table"><thead><tr>{hdr}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
+        duel_html = f'{_render_pw_dim_strip_html(pw.get("dim_margin_means") or {}, zh=zh)}<table class="oral-table"><thead><tr>{hdr}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
+    s2_audit_html = _render_consistency_audit_html(oral.get("consistency_audit") or {}, zh=zh)
 
     peer_list_html = ""
     if refs:
@@ -884,6 +1006,7 @@ def _oral_stage2_html(
       <div class="ed-right">
         {dim_html}
         {duel_html}
+        {s2_audit_html}
         {peer_list_html}
       </div>
     </section>
@@ -1108,37 +1231,110 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
         losses = len(details) - wins - ties
         if is_zh:
             rec_sub = f"{wins} 胜 · {ties} 平 · {losses} 负"
-            order_sub = "双向 A/B 与 B/A 换位裁决"
+            cov_sub = f"全量 {len(details)}/{vm['k_refs']} 篇直接对抗" if len(details) >= vm["k_refs"] else f"{len(details)}/{vm['k_refs']} 篇抽样对抗"
+            order_sub = f"{cov_sub}<br/>双向 A/B 与 B/A 换位裁决"
         else:
             rec_sub = f"{wins} wins · {ties} tie · {losses} losses" if ties == 1 else f"{wins} wins · {ties} ties · {losses} losses"
-            order_sub = "Both A/B &amp; B/A orders"
-        duel_blocks = []
-        for idx_d, d in enumerate(details):
-            out_raw = d.get("outcome")
-            if out_raw == "TIE":
-                out_key, out_lbl, out_c = "TIE", ("平" if is_zh else "Tie"), INK["ochre"]
-            elif out_raw == "WIN" or (out_raw is None and d.get("cand_won")):
-                out_key, out_lbl, out_c = "WIN", ("胜" if is_zh else "Win"), INK["green"]
+            cov_sub = f"Full {len(details)}/{vm['k_refs']} peer coverage" if len(details) >= vm["k_refs"] else f"{len(details)}/{vm['k_refs']} stratified anchors"
+            order_sub = f"{cov_sub}<br/>Both A/B &amp; B/A orders"
+        dim_strip_html = _render_pw_dim_strip_html(pw.get("dim_margin_means") or {}, zh=is_zh)
+        has_6d = any(isinstance(d.get("dim_margins"), dict) and len(d["dim_margins"]) > 1 for d in details)
+
+        if len(details) > 4:
+            # Compact editorial table for full K/K pairwise coverage (prevents multi-page bloat)
+            if has_6d:
+                t_cols = (
+                    ("对照论文", "创新/方法/实验/重要/写作", "综合", "结果")
+                    if is_zh
+                    else ("Accepted Peer", "Nov / Meth / Exp / Sig / Clar", "Margin", "Result")
+                )
             else:
-                out_key, out_lbl, out_c = "LOSS", ("负" if is_zh else "Loss"), INK["crimson"]
-            margin = float(d.get("cand_margin", 0.0))
-            ref_key = str(d.get("ref_key", f"Peer #{idx_d+1}"))
-            peer_lbl = peer_labels.get(ref_key) or _clean_peer_name(ref_key)
-            reason = html.escape(str(d.get("verdict_reason", "")).strip())
-            mini_svg = _render_mini_margin_svg(margin, out_key)
-            vs_prefix = "对比 " if is_zh else "vs. "
-            duel_blocks.append(
-                f'<div class="duel-item">'
-                f'  <div class="duel-head">'
-                f'    <span class="duel-peer">{vs_prefix}{html.escape(peer_lbl)}</span>'
-                f'    <span class="duel-score">'
-                f'      {mini_svg}'
-                f'      <strong style="color:{out_c};">{out_lbl} ({margin:+.1f})</strong>'
-                f'    </span>'
-                f'  </div>'
-                f'  <p class="duel-body">{reason}</p>'
-                f'</div>'
+                t_cols = (
+                    ("对照论文", "本稿在前 / 在后", "综合", "结果")
+                    if is_zh
+                    else ("Accepted Peer", "Draft 1st / 2nd", "Margin", "Result")
+                )
+            t_hdr = "".join(f"<th>{c}</th>" for c in t_cols)
+            t_rows = []
+            highlight_notes = []
+            for idx_d, d in enumerate(details):
+                out_raw = d.get("outcome")
+                if out_raw == "TIE":
+                    out_key, out_lbl, out_c = "TIE", ("平" if is_zh else "Tie"), INK["ochre"]
+                elif out_raw == "WIN" or (out_raw is None and d.get("cand_won")):
+                    out_key, out_lbl, out_c = "WIN", ("胜" if is_zh else "Win"), INK["green"]
+                else:
+                    out_key, out_lbl, out_c = "LOSS", ("负" if is_zh else "Loss"), INK["crimson"]
+                margin = float(d.get("cand_margin", 0.0))
+                ref_key = str(d.get("ref_key", f"Peer #{idx_d+1}"))
+                peer_lbl = peer_labels.get(ref_key) or _clean_peer_name(ref_key)
+                if has_6d:
+                    dm = d.get("dim_margins") or {}
+                    def _fmt_dm(v: float) -> str:
+                        if abs(v) < 1e-6:
+                            return "0"
+                        return f"{v:+.0f}" if abs(v - round(v)) < 1e-6 else f"{v:+.1f}"
+                    mid_col = " / ".join(
+                        _fmt_dm(float(dm[k])) if k in dm else "—"
+                        for k in ("novelty", "methodology", "experiments", "significance", "clarity")
+                    )
+                else:
+                    mid_col = order_margins(d)
+                t_rows.append(
+                    f'<tr><td>{html.escape(peer_lbl)}</td>'
+                    f'<td class="mono-cell">{html.escape(mid_col)}</td>'
+                    f'<td class="mono-cell">{margin:+.1f}</td>'
+                    f'<td style="color:{out_c};">{out_lbl}</td></tr>'
+                )
+                note_txt = str(d.get("tradeoff_explanation") or d.get("verdict_reason") or "").strip()
+                if note_txt and (out_key != "WIN" or len(highlight_notes) < 3):
+                    highlight_notes.append((peer_lbl, out_lbl, out_c, margin, note_txt))
+            notes_html = ""
+            if highlight_notes:
+                n_items = "".join(
+                    f'<li><strong>{html.escape(pl)}</strong> (<span style="color:{oc};font-weight:700;">{ol} {mg:+.1f}</span>)：{html.escape(nt)}</li>'
+                    if is_zh
+                    else f'<li><strong>{html.escape(pl)}</strong> (<span style="color:{oc};font-weight:700;">{ol} {mg:+.1f}</span>): {html.escape(nt)}</li>'
+                    for pl, ol, oc, mg, nt in highlight_notes[:4]
+                )
+                n_hdr = "代表性权衡说明" if is_zh else "Key Trade-off Highlights"
+                notes_html = f'<div class="s2-peers-head">{html.escape(n_hdr)}</div><ul class="audit-conflicts">{n_items}</ul>'
+            pw_body_html = (
+                f'{dim_strip_html}'
+                f'<table class="oral-table"><thead><tr>{t_hdr}</tr></thead><tbody>{"".join(t_rows)}</tbody></table>'
+                f'{notes_html}'
             )
+        else:
+            duel_blocks = []
+            for idx_d, d in enumerate(details):
+                out_raw = d.get("outcome")
+                if out_raw == "TIE":
+                    out_key, out_lbl, out_c = "TIE", ("平" if is_zh else "Tie"), INK["ochre"]
+                elif out_raw == "WIN" or (out_raw is None and d.get("cand_won")):
+                    out_key, out_lbl, out_c = "WIN", ("胜" if is_zh else "Win"), INK["green"]
+                else:
+                    out_key, out_lbl, out_c = "LOSS", ("负" if is_zh else "Loss"), INK["crimson"]
+                margin = float(d.get("cand_margin", 0.0))
+                ref_key = str(d.get("ref_key", f"Peer #{idx_d+1}"))
+                peer_lbl = peer_labels.get(ref_key) or _clean_peer_name(ref_key)
+                reason = html.escape(str(d.get("verdict_reason", "")).strip())
+                mini_svg = _render_mini_margin_svg(margin, out_key)
+                vs_prefix = "对比 " if is_zh else "vs. "
+                duel_blocks.append(
+                    f'<div class="duel-item">'
+                    f'  <div class="duel-head">'
+                    f'    <span class="duel-peer">{vs_prefix}{html.escape(peer_lbl)}</span>'
+                    f'    <span class="duel-score">'
+                    f'      {mini_svg}'
+                    f'      <strong style="color:{out_c};">{out_lbl} ({margin:+.1f})</strong>'
+                    f'    </span>'
+                    f'  </div>'
+                    f'  <p class="duel-body">{reason}</p>'
+                    f'</div>'
+                )
+            pw_body_html = dim_strip_html + "".join(duel_blocks)
+
+        s1_audit_html = _render_consistency_audit_html(vm.get("consistency_audit") or {}, zh=is_zh)
         pw_section_html = f"""
         <section class="ed-row">
           <div class="ed-left">
@@ -1147,7 +1343,8 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
             <div class="ed-sub">{html.escape(rec_sub)}<br/>{order_sub}</div>
           </div>
           <div class="ed-right">
-            {"".join(duel_blocks)}
+            {pw_body_html}
+            {s1_audit_html}
           </div>
         </section>
         """
@@ -1161,16 +1358,74 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
         zh=is_zh,
         section=next_sec,
     )
+    if stage2_detail_html:
+        next_sec += 1
+
+    # Multi-Year Stratified Comparison section (when --ref-years > 1)
+    multi_year_html = ""
+    my_data = vm.get("multi_year") or {}
+    if my_data.get("status") == "pooled" and my_data.get("years"):
+        my_years = my_data["years"]
+        p_my = float(my_data.get("pooled_p_accept", 0.0)) * 100.0
+        lo_my = float(my_data.get("pooled_ci_low", 0.0)) * 100.0
+        hi_my = float(my_data.get("pooled_ci_high", 0.0)) * 100.0
+        ss_my = float(my_data.get("pooled_p_single_shot", 0.0)) * 100.0
+        sens_pp = float(my_data.get("year_sensitivity_std", 0.0)) * 100.0
+        my_cols = (
+            ("参考年份", "跨年校正", "权重", "盲审排名", "两两胜率", "录用概率")
+            if is_zh
+            else ("Ref Year", "Drift Adj", "Weight", "Rank", "Pairwise", "P(Accept)")
+        )
+        my_hdr = "".join(f"<th>{c}</th>" for c in my_cols)
+        my_rows = []
+        for yr_r in my_years:
+            pw_w = yr_r.get("pw_win_rate")
+            pw_txt = f"{float(pw_w)*100:.0f}% ({float(yr_r.get('pw_margin_mean', 0.0)):+.2f})" if pw_w is not None else "—"
+            my_rows.append(
+                f'<tr><td>{yr_r["ref_year"]} (K={yr_r["k_refs"]})</td>'
+                f'<td class="mono-cell">{float(yr_r.get("recency_logit_offset", 0.0)):+.2f}</td>'
+                f'<td class="mono-cell">{float(yr_r.get("weight", 0.0))*100:.0f}%</td>'
+                f'<td class="mono-cell">#{float(yr_r.get("overall_mean_rank", 0.0)):.1f}</td>'
+                f'<td class="mono-cell">{html.escape(pw_txt)}</td>'
+                f'<td class="mono-cell">{float(yr_r.get("p_accept", 0.0))*100:.1f}%</td></tr>'
+            )
+        my_summary = (
+            f"跨 {len(my_years)} 年加权合并录用概率 <strong>{p_my:.1f}%</strong>（90% CI {lo_my:.1f}%–{hi_my:.1f}%，单次抽签 {ss_my:.1f}%），跨年敏感度 σ = {sens_pp:.1f} pp。"
+            if is_zh
+            else f"Pooled {len(my_years)}-year P(Accept) <strong>{p_my:.1f}%</strong> (90% CI {lo_my:.1f}%–{hi_my:.1f}%, single-shot {ss_my:.1f}%), year sensitivity σ = {sens_pp:.1f} pp."
+        )
+        multi_year_html = f"""
+        <section class="ed-row ed-row-keep">
+          <div class="ed-left">
+            <div class="ed-num">{next_sec:02d}</div>
+            <div class="ed-title">{"跨年分层对照" if is_zh else "Multi-Year Pool"}</div>
+            <div class="ed-sub">{f"近 {len(my_years)} 届独立分层队列<br/>按时间衰减与相关度加权" if is_zh else f"{len(my_years)} year-stratified cohorts<br/>Decay &amp; relevance weighted"}</div>
+          </div>
+          <div class="ed-right">
+            <p class="committee-body" style="margin-bottom:7px;">{my_summary}</p>
+            <table class="oral-table"><thead><tr>{my_hdr}</tr></thead><tbody>{"".join(my_rows)}</tbody></table>
+          </div>
+        </section>
+        """
+        next_sec += 1
 
     # Quiet Reference Pool section (when present in audit)
     ref_section_html = ""
     if audit and audit.get("references"):
-        sec_num = f"{next_sec + (1 if stage2_detail_html else 0):02d}"
+        sec_num = f"{next_sec:02d}"
         sources = format_peer_provenance(audit.get("provenance_counts") or {}, lang=lang_code)
-        ref_items = "".join(
-            f'<li><span class="ref-n">{i:02d}</span><span>{html.escape(_clean_peer_name(str(r.get("title") or r.get("paper_id") or "")))}</span></li>'
-            for i, r in enumerate(audit["references"], start=1)
-        )
+        ctype_map = _CONTRIB_TYPE_ZH if is_zh else _CONTRIB_TYPE_EN
+        ref_li_list = []
+        for i, r in enumerate(audit["references"], start=1):
+            r_title = html.escape(_clean_peer_name(str(r.get("title") or r.get("paper_id") or "")))
+            tags = []
+            if r.get("contribution_type"):
+                tags.append(ctype_map.get(str(r["contribution_type"]), str(r["contribution_type"])))
+            if r.get("relevance_4d_score") is not None:
+                tags.append(f"{float(r['relevance_4d_score']):.1f}/5")
+            tag_html = f' <span style="color:{INK["light"]};font-size:7.8pt;">[{" · ".join(tags)}]</span>' if tags else ""
+            ref_li_list.append(f'<li><span class="ref-n">{i:02d}</span><span>{r_title}{tag_html}</span></li>')
+        ref_items = "".join(ref_li_list)
         ref_section_html = f"""
         <section class="ed-row ed-row-keep">
           <div class="ed-left">
@@ -1776,6 +2031,73 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
     margin: 8px 0 4px;
     letter-spacing: 0.03em;
   }}
+  .mono-cell {{
+    font-family: 'Liberation Mono', Consolas, monospace;
+    font-size: 8.2pt;
+  }}
+  .pw-dim-head {{
+    font-size: 8pt;
+    font-weight: 700;
+    color: {INK['muted']};
+    margin-bottom: 4px;
+  }}
+  .pw-dim-strip {{
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 6px;
+    margin-bottom: 9px;
+  }}
+  .pw-dim-chip {{
+    background: {INK['tint']};
+    border: 1px solid {INK['rule']};
+    border-radius: 4px;
+    padding: 4px 5px;
+    text-align: center;
+    font-size: 8pt;
+    color: {INK['muted']};
+  }}
+  .pw-dim-chip strong {{
+    display: block;
+    font-family: 'Liberation Mono', Consolas, monospace;
+    font-size: 9pt;
+    margin-top: 1px;
+  }}
+  .audit-box {{
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px dashed {INK['rule']};
+  }}
+  .audit-strip {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    font-size: 8.5pt;
+    color: {INK['muted']};
+    margin-bottom: 4px;
+  }}
+  .audit-strip strong {{
+    font-family: 'Liberation Mono', Consolas, monospace;
+    color: {INK['black']};
+  }}
+  .audit-ok {{
+    font-size: 8.5pt;
+    color: {INK['green']};
+  }}
+  .audit-conflicts {{
+    list-style: none;
+    margin-top: 4px;
+  }}
+  .audit-conflicts li {{
+    font-size: 8.6pt;
+    line-height: 1.44;
+    color: {INK['body']};
+    margin-bottom: 3px;
+  }}
+  .audit-tag {{
+    font-family: 'Liberation Mono', Consolas, monospace;
+    font-size: 7.9pt;
+    color: {INK['ochre']};
+  }}
 </style>
 </head>
 <body>
@@ -1892,6 +2214,7 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
 
   {pw_section_html}
   {stage2_detail_html}
+  {multi_year_html}
   {ref_section_html}
 
   <footer class="fb-note">

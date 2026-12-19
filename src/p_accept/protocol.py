@@ -53,6 +53,10 @@ class ReferencePeerAudit:
     source_path: str = ""
     provenance: str = "local_pdf"
     source_url: str | None = None
+    contribution_type: str | None = None
+    relevance_4d: dict[str, float] | None = None
+    relevance_4d_score: float | None = None
+    rerank_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -198,6 +202,12 @@ def audit_reference_pool(
         # Catalog titles are often cleaner than embedded PDF metadata (used for reporting only).
         clean_title = str(source.get("title") or r.title or r.paper_id).strip()
         provenance = source.get("provenance")
+        rel4d = source.get("relevance_4d") if isinstance(source.get("relevance_4d"), dict) else None
+        rel4d_score = source.get("relevance_4d_score")
+        try:
+            rel4d_score_f = round(float(rel4d_score), 4) if rel4d_score is not None else None
+        except (TypeError, ValueError):
+            rel4d_score_f = None
         peer_audits.append(
             ReferencePeerAudit(
                 paper_id=r.paper_id,
@@ -208,6 +218,10 @@ def audit_reference_pool(
                 source_path=r.source_path,
                 provenance=provenance if isinstance(provenance, str) and provenance in PEER_SOURCE_LABELS else "local_pdf",
                 source_url=source["source_url"] if isinstance(source.get("source_url"), str) else None,
+                contribution_type=str(source["contribution_type"]) if source.get("contribution_type") else None,
+                relevance_4d=rel4d,
+                relevance_4d_score=rel4d_score_f,
+                rerank_reason=str(source["rerank_reason"]) if source.get("rerank_reason") else None,
             )
         )
 

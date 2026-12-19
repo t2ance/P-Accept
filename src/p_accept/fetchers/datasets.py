@@ -520,7 +520,20 @@ def load_local_pdf_dir(
         rng = random.Random(seed)
         chosen_pdfs = sorted(rng.sample(all_pdfs, len(all_pdfs) if provenance else limit), key=preferences.__getitem__)[:limit]
 
-    chosen_pdfs.sort(key=preferences.__getitem__)
+    if provenance and any(
+        isinstance(provenance.get(p.name, {}).get("rerank_score"), (int, float))
+        for p in all_pdfs
+    ):
+        chosen_pdfs.sort(
+            key=lambda p: (
+                0 if provenance.get(p.name, {}).get("rerank_score") is not None else 1,
+                -float(provenance.get(p.name, {}).get("rerank_score") or 0),
+                -float(provenance.get(p.name, {}).get("similarity") or 0),
+                preferences[p],
+            )
+        )
+    else:
+        chosen_pdfs.sort(key=preferences.__getitem__)
     return [
         blind_pdf_file(p, paper_id=p.stem, venue=venue, year=year, label="reference")
         for p in chosen_pdfs
@@ -777,6 +790,7 @@ def fetch_open_access_peers(
     min_similarity: float = 0.06,
     seed: int = 42,
     venues_yaml: Path | None = None,
+    rerank_model: str | None = None,
 ) -> list[Path]:
     """Fetch preset peers first and fill remaining slots with OpenAlex and arXiv."""
     if k <= 0:
@@ -786,11 +800,12 @@ def fetch_open_access_peers(
     saved: list[Path] = []
     preset, matches = search_preset_peers(
         candidate_text or topic, venue, ref_year=year, top_k=max(40, k),
-        candidate_title=candidate_title,
+        candidate_title=candidate_title, rerank_model=rerank_model,
     )
     if preset is not None:
         result = download_preset_peers(
-            preset, matches, k=k, cache_dir=Path(out_dir), max_attempts=max(40, k)
+            preset, matches, k=k, cache_dir=Path(out_dir), max_attempts=max(40, k),
+            preserve_rank_order=True if rerank_model else None,
         )
         saved.extend(result["pdf_paths"])
         for paper in result["fetched_records"]:
@@ -825,12 +840,13 @@ def fetch_venue_references(
     min_similarity: float = 0.06,
     seed: int = 42,
     venues_yaml: Path | None = None,
+    rerank_model: str | None = None,
 ) -> list[Path]:
     """Fetch accepted reference PDFs through the preset-first retrieval pipeline."""
     return fetch_open_access_peers(
         venue, year, out_dir, k=count, topic=topic, candidate_text=candidate_text,
         candidate_title=candidate_title, min_similarity=min_similarity, seed=seed,
-        venues_yaml=venues_yaml,
+        venues_yaml=venues_yaml, rerank_model=rerank_model,
     )
 
 

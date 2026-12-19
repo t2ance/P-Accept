@@ -29,8 +29,8 @@ OPENALEX = "https://api.openalex.org"
 DAC_PROGRAM = "https://confcats-siteplex.s3.amazonaws.com/dac/images/dac-2026_program_july-22.pdf"
 HEADERS = {"User-Agent": "P-Accept/1.0 (conference metadata catalog)"}
 PAPER_VENUES = {
-    "iclr": ("ICLR", "Machine Learning", (2025, 2026)),
-    "nips": ("NeurIPS", "Machine Learning", (2024, 2025)),
+    "iclr": ("ICLR", "Machine Learning", (2024, 2025, 2026)),
+    "nips": ("NeurIPS", "Machine Learning", (2023, 2024, 2025)),
     "icml": ("ICML", "Machine Learning", (2024, 2025, 2026)),
     "colm": ("COLM", "Machine Learning", (2024, 2025)),
     "aaai": ("AAAI", "Artificial Intelligence", (2025,)),

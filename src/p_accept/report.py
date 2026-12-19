@@ -117,6 +117,8 @@ def format_report_markdown(
     venue_noise_info: tuple[float | None, float | None] = (None, None),
     protocol_audit: dict[str, Any] | None = None,
     oral_comparison: dict[str, Any] | None = None,
+    consistency_audit: dict[str, Any] | None = None,
+    multi_year_comparison: dict[str, Any] | None = None,
 ) -> str:
     """Render an easy-to-scan Markdown report with positioning badge, gauge, and actionable feedback."""
     pi_v = float(cal_pred["venue_accept_rate"])
@@ -287,10 +289,17 @@ def format_report_markdown(
         total_m = len(pairwise_res.anchor_details)
         swap_note = (
             f" · A/B+B/A swap-consistent `{pairwise_res.swap_consistency_rate*100:.0f}%`"
+            f" (mean swap diff `{getattr(pairwise_res, 'mean_swap_margin_diff', 0.0):.2f}`)"
             if getattr(pairwise_res, "bidirectional", False)
             else ""
         )
+        cov_label = f"All {total_m} Accepted Peers (100% coverage)" if total_m >= rank_res.k_refs else f"Stratified Accepted Anchors ({total_m}/{rank_res.k_refs})"
         rec_str = f"{wins}W-{ties}T-{total_m - wins - ties}L" if ties else f"{wins} / {total_m} wins"
+        dim_means = getattr(pairwise_res, "dim_margin_means", None) or {}
+        ref_title_map = {
+            str(r.get("paper_id") or ""): str(r.get("title") or r.get("paper_id") or "")
+            for r in ((protocol_audit or {}).get("references") or [])
+        }
         lines.extend(
             [
                 "",
@@ -298,13 +307,35 @@ def format_report_markdown(
                 "",
                 "## Direct Head-to-Head Pairwise Verification (Advocate + Skeptic)",
                 "",
-                f"- **Record vs. Stratified Accepted Anchors (`#2 / #5 / #8`):** **{rec_str}** "
+                f"- **Record vs. {cov_label}:** **{rec_str}** "
                 f"(`{pairwise_res.pw_win_rate*100:.0f}%`, mean dominance margin `{pairwise_res.pw_margin_mean:+.2f}` on $[-3, +3]$){swap_note}",
-                "",
-                "| Anchor Peer | Outcome | Margin | Verdict Summary |",
-                "| :--- | :---: | :---: | :--- |",
             ]
         )
+        if dim_means:
+            dm_bits = " · ".join(
+                f"{k.title()} `{dim_means[k]:+.2f}`"
+                for k in ("novelty", "methodology", "experiments", "significance", "clarity", "overall")
+                if k in dim_means
+            )
+            if dm_bits:
+                lines.append(f"- **Mean 6-Dimension Pairwise Margins:** {dm_bits}")
+        has_6d = any(isinstance(d.get("dim_margins"), dict) and len(d["dim_margins"]) > 1 for d in pairwise_res.anchor_details)
+        if has_6d:
+            lines.extend(
+                [
+                    "",
+                    "| Peer | Outcome | Overall | Nov / Meth / Exp / Sig / Clar | Verdict & Trade-off |",
+                    "| :--- | :---: | :---: | :---: | :--- |",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "",
+                    "| Anchor Peer | Outcome | Margin | Verdict Summary |",
+                    "| :--- | :---: | :---: | :--- |",
+                ]
+            )
         for d in pairwise_res.anchor_details:
             out_raw = d.get("outcome")
             if out_raw == "TIE":
@@ -313,8 +344,53 @@ def format_report_markdown(
                 outcome = "WIN"
             else:
                 outcome = "LOSS"
+            rkey = str(d.get("ref_key") or "")
+            peer_disp = ref_title_map.get(rkey, rkey).replace("|", "/").replace("\n", " ")
             reason = str(d.get("verdict_reason", "")).replace("\n", " ").replace("|", "/")
-            lines.append(f"| `{d['ref_key']}` | **{outcome}** | `{d['cand_margin']:+.1f}` | {reason} |")
+            tradeoff = str(d.get("tradeoff_explanation", "")).replace("\n", " ").replace("|", "/")
+            if has_6d:
+                dm = d.get("dim_margins") or {}
+                sub_str = " / ".join(
+                    f"{float(dm[k]):+.1f}" if k in dm else "—"
+                    for k in ("novelty", "methodology", "experiments", "significance", "clarity")
+                )
+                note = f"{reason} *(Trade-off: {tradeoff})*" if tradeoff and tradeoff != reason else reason
+                lines.append(f"| {peer_disp} | **{outcome}** | `{d['cand_margin']:+.1f}` | `{sub_str}` | {note} |")
+            else:
+                lines.append(f"| `{rkey}` | **{outcome}** | `{d['cand_margin']:+.1f}` | {reason} |")
+
+    if consistency_audit and consistency_audit.get("status") == "audited":
+        ra = consistency_audit.get("ranking_agreement")
+        sp = consistency_audit.get("spearman_rank_vs_margin")
+        sw = consistency_audit.get("swap_consistency_rate")
+        msd = consistency_audit.get("mean_swap_margin_diff")
+        n_dec = int(consistency_audit.get("n_decisive") or 0)
+        n_ag = int(consistency_audit.get("n_agree") or 0)
+        sp_str = f"`{sp:+.3f}`" if sp is not None else "—"
+        ra_str = f"`{ra*100:.1f}%` ({n_ag}/{n_dec} decisive)" if ra is not None else "—"
+        lines.extend(
+            [
+                "",
+                "### Listwise vs. Pairwise Consistency Audit",
+                "",
+                f"- **Ranking Agreement:** {ra_str} · **Spearman $\\rho$ (Listwise Rank vs. Pairwise Margin):** {sp_str} · "
+                f"**Swap Consistency:** `{sw*100:.0f}%` · **Mean Swap Margin Diff:** `{msd:.2f}`",
+            ]
+        )
+        conflicts = consistency_audit.get("conflicts") or []
+        if not conflicts:
+            lines.append("- **Flagged Conflicts:** None — Listwise and Pairwise signals are fully consistent.")
+        else:
+            lines.append(f"- **Flagged Conflicts ({len(conflicts)}):**")
+            for c in conflicts:
+                c_title = str(c.get("ref_title") or c.get("ref_key") or "").replace("\n", " ")
+                ctype = str(c.get("conflict_type") or "")
+                exp = str(c.get("adjudication_explanation") or c.get("verdict_reason") or "").replace("\n", " ")
+                rec = f" [trust: `{c['recommended_signal']}`]" if c.get("recommended_signal") else ""
+                lines.append(
+                    f"  - **{c_title}** (`{ctype}`: Listwise `#{c.get('cand_listwise_rank')}` vs `#{c.get('ref_listwise_rank')}`, "
+                    f"Pairwise `{c.get('pairwise_outcome')}` `{float(c.get('cand_margin', 0.0)):+.1f}`){rec}: {exp}"
+                )
 
     if oral_comparison and oral_comparison.get("status") == "scored":
         cohort_lbl = str(oral_comparison.get("cohort_label") or "Oral")
@@ -354,10 +430,21 @@ def format_report_markdown(
         oral_details = oral_pw.get("anchor_details") or []
         if oral_details:
             ref_by_id = {str(r.get("paper_id") or ""): r for r in oral_refs}
+            o_cov = f"All {len(oral_details)}/{oral_k} Peers" if len(oral_details) >= oral_k else f"{len(oral_details)}/{oral_k} Stratified Anchors"
+            o_dm = oral_pw.get("dim_margin_means") or {}
+            lines.append(f"### Top-Tier Head-to-Head Duels ({o_cov})")
+            lines.append("")
+            if o_dm:
+                o_dm_bits = " · ".join(
+                    f"{k.title()} `{float(o_dm[k]):+.2f}`"
+                    for k in ("novelty", "methodology", "experiments", "significance", "clarity", "overall")
+                    if k in o_dm
+                )
+                if o_dm_bits:
+                    lines.append(f"- **Stage 2 Mean 6D Margins:** {o_dm_bits}")
+                    lines.append("")
             lines.extend(
                 [
-                    "### Top-Tier Head-to-Head Duels (`#2 / #5 / #8` Stratified Anchors)",
-                    "",
                     "| Peer | Tier | Draft first / second | Result | Mean margin |",
                     "| :--- | :---: | :---: | :---: | ---: |",
                 ]
@@ -370,6 +457,53 @@ def format_report_markdown(
                 lines.append(
                     f"| {title_o} | {tier_o} | {order_margins(duel)} | **{duel.get('outcome', '')}** | `{float(duel.get('cand_margin', 0.0)):+.1f}` |"
                 )
+        o_audit = oral_comparison.get("consistency_audit") or {}
+        if o_audit.get("status") == "audited":
+            o_ra = o_audit.get("ranking_agreement")
+            o_sp = o_audit.get("spearman_rank_vs_margin")
+            o_sp_s = f"`{o_sp:+.3f}`" if o_sp is not None else "—"
+            o_ra_s = f"`{o_ra*100:.1f}%` ({o_audit.get('n_agree', 0)}/{o_audit.get('n_decisive', 0)})" if o_ra is not None else "—"
+            lines.append("")
+            lines.append(
+                f"- **Stage 2 Consistency Audit:** Ranking Agreement {o_ra_s} · Spearman $\\rho$ {o_sp_s} · "
+                f"Swap Consistency `{float(o_audit.get('swap_consistency_rate') or 0)*100:.0f}%` · "
+                f"Conflicts `{o_audit.get('n_conflicts', 0)}`"
+            )
+            for c in (o_audit.get("conflicts") or [])[:4]:
+                c_t = str(c.get("ref_title") or c.get("ref_key") or "")
+                c_e = str(c.get("adjudication_explanation") or c.get("verdict_reason") or "").replace("\n", " ")
+                lines.append(f"  - **{c_t}** (`{c.get('conflict_type')}`): {c_e}")
+
+    if multi_year_comparison and multi_year_comparison.get("status") == "pooled":
+        my_years = multi_year_comparison.get("years") or []
+        p_my = float(multi_year_comparison.get("pooled_p_accept", 0.0)) * 100.0
+        lo_my = float(multi_year_comparison.get("pooled_ci_low", 0.0)) * 100.0
+        hi_my = float(multi_year_comparison.get("pooled_ci_high", 0.0)) * 100.0
+        ss_my = float(multi_year_comparison.get("pooled_p_single_shot", 0.0)) * 100.0
+        sens_std = float(multi_year_comparison.get("year_sensitivity_std", 0.0)) * 100.0
+        lines.extend(
+            [
+                "",
+                "---",
+                "",
+                f"## Multi-Year Stratified Comparison ({len(my_years)} Prior Years)",
+                "",
+                f"- **Pooled Multi-Year $P(\\text{{Accept}})$:** **{p_my:.1f}%** (90% CI `[{lo_my:.1f}%, {hi_my:.1f}%]`, "
+                f"Pooled Single-Shot `{ss_my:.1f}%`) · **Year Sensitivity ($\\sigma_y$):** `{sens_std:.1f}` pp",
+                "",
+                "| Ref Year | Lag | Drift Adj | Pool Weight | Mean Rank | Pairwise Win | Year $P(\\text{Accept})$ | Year $P_{\\text{1-shot}}$ |",
+                "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for yr_row in my_years:
+            pw_w = yr_row.get("pw_win_rate")
+            pw_s = f"`{float(pw_w)*100:.0f}%` (`{float(yr_row.get('pw_margin_mean', 0.0)):+.2f}`)" if pw_w is not None else "—"
+            lines.append(
+                f"| {yr_row['ref_year']} (K={yr_row['k_refs']}) | {yr_row['year_lag']}y | "
+                f"`{float(yr_row.get('recency_logit_offset', 0.0)):+.2f}` | `{float(yr_row.get('weight', 0.0))*100:.1f}%` | "
+                f"#{float(yr_row.get('overall_mean_rank', 0.0)):.1f} | {pw_s} | "
+                f"**{float(yr_row.get('p_accept', 0.0))*100:.1f}%** | {float(yr_row.get('p_single_shot', 0.0))*100:.1f}% |"
+            )
 
     lines.extend(
         [
@@ -408,23 +542,49 @@ def format_report_markdown(
             lines.append(f"{idx}. {rat}")
 
     if protocol_audit and protocol_audit.get("references"):
-        lines.extend(
-            [
-                "",
-                "---",
-                "",
-                "## Reference Pool & Protocol Receipt",
-                "",
-                "| # | Prior-Year Accepted Peer | Pages | Topic Sim | Source |",
-                "| :---: | :--- | :---: | :---: | :--- |",
-            ]
-        )
-        for idx_r, ref_info in enumerate(protocol_audit["references"], start=1):
-            r_title = str(ref_info.get("title") or ref_info.get("paper_id") or "—").replace("|", "/")
-            r_pages = ref_info.get("pages") or "—"
-            r_sim = float(ref_info.get("topic_similarity", 0.0))
-            r_source = PEER_SOURCE_LABELS.get(ref_info.get("provenance"), PEER_SOURCE_LABELS["local_pdf"])[0]
-            lines.append(f"| {idx_r} | {r_title} | {r_pages} | `{r_sim:.3f}` | {r_source} |")
+        has_4d = any(r.get("relevance_4d_score") is not None for r in protocol_audit["references"])
+        if has_4d:
+            lines.extend(
+                [
+                    "",
+                    "---",
+                    "",
+                    "## Reference Pool & Protocol Receipt",
+                    "",
+                    "| # | Prior-Year Accepted Peer | Type | 4D Rel (T/P/M/C) | Pages | Source |",
+                    "| :---: | :--- | :---: | :---: | :---: | :--- |",
+                ]
+            )
+            for idx_r, ref_info in enumerate(protocol_audit["references"], start=1):
+                r_title = str(ref_info.get("title") or ref_info.get("paper_id") or "—").replace("|", "/")
+                r_pages = ref_info.get("pages") or "—"
+                r_type = str(ref_info.get("contribution_type") or "—").replace("_", " ")
+                r4 = ref_info.get("relevance_4d") or {}
+                r4s = ref_info.get("relevance_4d_score")
+                if r4 and r4s is not None:
+                    r_rel = f"`{float(r4s):.2f}` ({int(round(r4.get('topic',0)))}/{int(round(r4.get('problem',0)))}/{int(round(r4.get('method',0)))}/{int(round(r4.get('contribution',0)))})"
+                else:
+                    r_rel = f"`{float(ref_info.get('topic_similarity', 0.0)):.3f}`"
+                r_source = PEER_SOURCE_LABELS.get(ref_info.get("provenance"), PEER_SOURCE_LABELS["local_pdf"])[0]
+                lines.append(f"| {idx_r} | {r_title} | {r_type} | {r_rel} | {r_pages} | {r_source} |")
+        else:
+            lines.extend(
+                [
+                    "",
+                    "---",
+                    "",
+                    "## Reference Pool & Protocol Receipt",
+                    "",
+                    "| # | Prior-Year Accepted Peer | Pages | Topic Sim | Source |",
+                    "| :---: | :--- | :---: | :---: | :--- |",
+                ]
+            )
+            for idx_r, ref_info in enumerate(protocol_audit["references"], start=1):
+                r_title = str(ref_info.get("title") or ref_info.get("paper_id") or "—").replace("|", "/")
+                r_pages = ref_info.get("pages") or "—"
+                r_sim = float(ref_info.get("topic_similarity", 0.0))
+                r_source = PEER_SOURCE_LABELS.get(ref_info.get("provenance"), PEER_SOURCE_LABELS["local_pdf"])[0]
+                lines.append(f"| {idx_r} | {r_title} | {r_pages} | `{r_sim:.3f}` | {r_source} |")
 
     lines.extend(
         [

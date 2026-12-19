@@ -22,9 +22,15 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
 
     provider = "codex-cli"
 
-    def __init__(self, model: str = "gpt-6-luna", timeout: float = 240.0) -> None:
+    def __init__(
+        self,
+        model: str = "gpt-6-luna",
+        timeout: float = 240.0,
+        reasoning_effort: str | None = None,
+    ) -> None:
         self.model = model
         self.timeout = timeout
+        self.reasoning_effort = reasoning_effort
 
     def complete_json(
         self,
@@ -61,8 +67,11 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
                     "-o",
                     str(out_file),
                 ]
-                if self.model == "gpt-6.3-astra":
-                    cmd.extend(["--ignore-user-config", "-c", 'model_reasoning_effort="medium"'])
+                eff = self.reasoning_effort or ("medium" if self.model == "gpt-6.3-astra" else None)
+                if eff or self.model == "gpt-6.3-astra":
+                    cmd.append("--ignore-user-config")
+                    if eff:
+                        cmd.extend(["-c", f'model_reasoning_effort="{eff}"'])
                     for feature in ("apps", "plugins", "shell_tool", "unified_exec", "multi_agent"):
                         cmd.extend(["--disable", feature])
                 if image_paths:

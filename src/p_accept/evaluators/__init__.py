@@ -56,7 +56,7 @@ def create_evaluator(
     model = model.strip()
 
     if provider in ("codex", "codex-cli"):
-        return CodexCLIOfflineEvaluator(model=model)
+        return CodexCLIOfflineEvaluator(model=model, reasoning_effort=reasoning_effort)
     if provider in ("claude", "claude-cli"):
         return ClaudeCLIOfflineEvaluator(model=model)
     if provider in ("antigravity", "workflow-cache"):

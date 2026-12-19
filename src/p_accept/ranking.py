@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import random
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -792,17 +793,37 @@ def evaluate_naive_absolute(
 # P-Accept v2.5: Direct Full-Paper Advocate + Skeptic Pairwise Verification
 # ---------------------------------------------------------------------------
 
+PAIRWISE_DIMENSIONS = (
+    "novelty",
+    "methodology",
+    "experiments",
+    "significance",
+    "clarity",
+    "overall",
+)
+
+ERA_NORMALIZED_PAIRWISE_NOTE = (
+    "\n- ERA-NORMALIZED ADJUDICATION: One manuscript may come from an earlier conference cycle (2-3 years earlier). "
+    "Judge methodological rigor, conceptual originality, and experimental thoroughness relative to each paper's own "
+    "contemporary baselines and standards; do NOT penalize a paper merely for evaluating older model generations or "
+    "earlier benchmarks, and do NOT reward a paper merely for using a newer base model."
+)
+
 PAIRWISE_SYSTEM_PROMPT = """You are chairing a Program Committee head-to-head adjudication between TWO complete anonymized manuscripts: [Paper_A] and [Paper_B].
 
 CRITICAL RULES:
 - Judge ONLY from the provided anonymized full-text excerpts (which include both the Abstract/Intro/Method and the full Evaluation/Conclusion of each paper). Do NOT guess authors, institutions, or venues.
 - First play the ADVOCATE (Champion Defense) for BOTH papers: articulate the strongest affirmative reason a senior PC member would fight to accept each paper, including niche/theoretical/systems breakthroughs that might read densely.
 - Second play the SKEPTIC (Veto Audit) for BOTH papers: check first-principles math/bandwidth/resource consistency, baseline fairness, and whether novelty is genuine vs. incremental repackaging.
-- Third, decide which paper is MORE ACCEPT-WORTHY at an elite conference (NO ties!). Weigh overall scientific significance proportionally against flaws: do NOT let neat presentation rescue an incremental or fundamentally broken paper; conversely, do NOT let a single localized/fixable flaw, minor missing ablation, or budget-omitted middle/appendix section trigger a decisive loss (-2/-3) against a weaker/incremental paper unless the core thesis itself is completely invalidated with no salvageable contribution. Remember that pure-theory papers should be judged on theoretical breakthroughs and proof rigor rather than empirical plots.
-- Assign a signed dominance margin from -3 to +3 where:
+- Third, score SIX explicit signed head-to-head margins (Paper_A minus Paper_B) in `dim_margins`:
+    * `novelty`, `methodology`, `experiments`, `significance`, `clarity` (each integer in -3..+3; 0 allowed if truly tied on that dimension)
+    * `overall` (must be nonzero integer in -3, -2, -1, 1, 2, 3, matching `margin_A_minus_B` and `winner`)
+- Weigh overall scientific significance proportionally against flaws: do NOT let neat presentation rescue an incremental or fundamentally broken paper; conversely, do NOT let a single localized/fixable flaw, minor missing ablation, or budget-omitted middle/appendix section trigger a decisive loss (-2/-3) against a weaker/incremental paper unless the core thesis itself is completely invalidated with no salvageable contribution. Remember that pure-theory papers should be judged on theoretical breakthroughs and proof rigor rather than empirical plots.
+- Scale for signed dominance margins:
     +3 = Paper_A decisively stronger (clear tier above)
     +2 = Paper_A clearly stronger
     +1 = Paper_A narrowly stronger
+     0 = roughly tied on this sub-dimension (sub-dimensions only; overall must be nonzero)
     -1 = Paper_B narrowly stronger
     -2 = Paper_B clearly stronger
     -3 = Paper_B decisively stronger
@@ -816,8 +837,17 @@ Return ONLY a valid JSON object with these exact keys:
   "advocate_B": "2 sentences: strongest senior PC champion defense for Paper_B.",
   "skeptic_A": "2 sentences: sharpest technical/novelty veto flaw in Paper_A (or 'No fatal flaws').",
   "skeptic_B": "2 sentences: sharpest technical/novelty veto flaw in Paper_B (or 'No fatal flaws').",
+  "dim_margins": {{
+    "novelty": <integer in -3..+3>,
+    "methodology": <integer in -3..+3>,
+    "experiments": <integer in -3..+3>,
+    "significance": <integer in -3..+3>,
+    "clarity": <integer in -3..+3>,
+    "overall": <integer in -3, -2, -1, 1, 2, 3>
+  }},
   "winner": "EXACTLY 'A' or 'B'",
-  "margin_A_minus_B": <integer in -3, -2, -1, 1, 2, 3>,
+  "margin_A_minus_B": <integer in -3, -2, -1, 1, 2, 3 matching dim_margins.overall>,
+  "tradeoff_explanation": "1-2 sentences explaining how sub-dimension advantages/weaknesses were weighed to decide the overall winner.",
   "verdict_reason": "1-2 sentences explaining why the winner beats the loser head-to-head."
 }}
 
@@ -862,6 +892,10 @@ class DirectPairwiseResult:
     bidirectional: bool = True
     swap_consistency_rate: float = 1.0
     total_latency_s: float = 0.0
+    dim_margin_means: dict[str, float] = field(default_factory=dict)
+    mean_swap_margin_diff: float = 0.0
+    max_swap_margin_diff: float = 0.0
+    era_normalized: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -870,24 +904,28 @@ class DirectPairwiseResult:
 def run_direct_pairwise_verification(
     candidate_key: str,
     candidate_blind_text: str,
-    anchor_refs: list[tuple[str, str]],  # list of (ref_key, ref_blind_text), e.g., peers ranked #2, #5, #8
+    anchor_refs: list[tuple[str, str]],  # list of (ref_key, ref_blind_text), all K peers or stratified anchors
     evaluator: BaseOfflineEvaluator,
     *,
     seed: int = 42,
     checkpoint: CheckpointStore | None = None,
-    prompt_version: str = "v5_pw_mainbody",
+    prompt_version: str = "v6_pw_multidim",
     bidirectional: bool = True,
     workers: int = 1,
     strict: bool = False,
+    era_normalized: bool = False,
 ) -> DirectPairwiseResult:
     """Run parallel, position-debiased head-to-head Advocate+Skeptic duels against anchor peers.
 
     When `bidirectional=True` (default), evaluates BOTH `(Cand=A, Ref=B)` and `(Ref=A, Cand=B)`
     in parallel for every anchor so A/B position bias cancels to exact 0.0, averaging the two
-    signed margins and marking order-inconsistent flips as neutral ties (0.5 win credit).
+    signed margins (overall and 6 sub-dimensions) and marking order-inconsistent flips as neutral
+    ties (0.5 win credit).
     """
     cand_ex = _head_tail_excerpt(candidate_blind_text)
     cand_sha = hashlib.sha256(cand_ex.encode("utf-8")).hexdigest()[:16]
+    eff_prompt_ver = f"{prompt_version}_eranorm" if era_normalized else prompt_version
+    sys_prompt = PAIRWISE_SYSTEM_PROMPT + (ERA_NORMALIZED_PAIRWISE_NOTE if era_normalized else "")
 
     # Build individual orientation jobs (2 per anchor if bidirectional, else 1 coin-flipped orientation)
     call_jobs: list[dict[str, Any]] = []
@@ -904,7 +942,7 @@ def run_direct_pairwise_verification(
         for cand_is_a in orientations:
             ck = CheckpointStore.make_key(
                 "direct_pw_v2",
-                prompt_version,
+                eff_prompt_ver,
                 evaluator.provider,
                 evaluator.model,
                 cand_sha,
@@ -942,10 +980,10 @@ def run_direct_pairwise_verification(
             return cached["parsed"], float(cached.get("latency_s", 0.0))
         text_a, text_b = (cand_ex, job["ref_ex"]) if job["cand_is_a"] else (job["ref_ex"], cand_ex)
         resp = evaluator.complete_json(
-            PAIRWISE_SYSTEM_PROMPT,
+            sys_prompt,
             PAIRWISE_USER_TEMPLATE.format(text_a=text_a, text_b=text_b),
             temperature=0.0,
-            max_tokens=1000,
+            max_tokens=1300,
         )
         parsed = resp.parsed or {}
         _validate_duel(parsed)
@@ -958,6 +996,7 @@ def run_direct_pairwise_verification(
                     "ref_key": job["ref_key"],
                     "cand_is_a": job["cand_is_a"],
                     "model": f"{evaluator.provider}:{evaluator.model}",
+                    "era_normalized": era_normalized,
                     "parsed": parsed,
                     "latency_s": lat,
                 },
@@ -971,7 +1010,7 @@ def run_direct_pairwise_verification(
     else:
         duel_outputs = [_run_one_duel(j) for j in call_jobs]
 
-    def _parse_signed(parsed: dict[str, Any], cand_is_a: bool) -> tuple[bool, float]:
+    def _parse_signed(parsed: dict[str, Any], cand_is_a: bool) -> tuple[bool, float, dict[str, float]]:
         winner_raw = str(parsed.get("winner", "")).strip().upper()
         try:
             m_ab = float(parsed.get("margin_A_minus_B", 0.0))
@@ -984,7 +1023,22 @@ def run_direct_pairwise_verification(
         c_won = (winner_raw == "A") if cand_is_a else (winner_raw == "B")
         if winner_raw not in ("A", "B"):
             c_won = c_margin > 0.0
-        return c_won, c_margin
+
+        raw_dm = parsed.get("dim_margins")
+        signed_dims: dict[str, float] = {}
+        if isinstance(raw_dm, dict):
+            for d in PAIRWISE_DIMENSIONS:
+                val = raw_dm.get(d)
+                if val is None or isinstance(val, bool):
+                    continue
+                try:
+                    fv = float(np.clip(float(val), -3.0, 3.0))
+                    signed_dims[d] = fv if cand_is_a else -fv
+                except (TypeError, ValueError):
+                    continue
+        if "overall" not in signed_dims:
+            signed_dims["overall"] = c_margin
+        return c_won, c_margin, signed_dims
 
     # Group duel outputs back by anchor index
     grouped: dict[int, list[tuple[dict[str, Any], dict[str, Any], float]]] = {}
@@ -996,6 +1050,8 @@ def run_direct_pairwise_verification(
     win_credits = 0.0
     consistent_cnt = 0
     margins: list[float] = []
+    swap_diffs: list[float] = []
+    dim_buckets: dict[str, list[float]] = {d: [] for d in PAIRWISE_DIMENSIONS}
     details: list[dict[str, Any]] = []
 
     for idx, (ref_key, _) in enumerate(anchor_refs):
@@ -1004,18 +1060,25 @@ def run_direct_pairwise_verification(
             # First is cand_is_a=True, second is cand_is_a=False
             _, p_ab, _ = runs[0]
             _, p_ba, _ = runs[1]
-            won_ab, m_ab = _parse_signed(p_ab, True)
-            won_ba, m_ba = _parse_signed(p_ba, False)
+            won_ab, m_ab, dm_ab = _parse_signed(p_ab, True)
+            won_ba, m_ba, dm_ba = _parse_signed(p_ba, False)
             cand_margin = 0.5 * (m_ab + m_ba)
+            s_diff = abs(m_ab - m_ba)
+            swap_diffs.append(s_diff)
+            avg_dims: dict[str, float] = {}
+            for d in PAIRWISE_DIMENSIONS:
+                vals = [v for v in (dm_ab.get(d), dm_ba.get(d)) if v is not None]
+                if vals:
+                    avg_v = round(float(np.mean(vals)), 3)
+                    avg_dims[d] = avg_v
+                    dim_buckets[d].append(avg_v)
             consistent = (won_ab == won_ba)
             if consistent:
                 consistent_cnt += 1
                 outcome = "WIN" if won_ab else "LOSS"
-                cand_won: bool | str = won_ab
                 win_credits += 1.0 if won_ab else 0.0
             else:
                 outcome = "TIE"
-                cand_won = False
                 win_credits += 0.5
             margins.append(cand_margin)
             details.append(
@@ -1028,15 +1091,20 @@ def run_direct_pairwise_verification(
                     "cand_margin": round(cand_margin, 3),
                     "margin_cand_first": m_ab,
                     "margin_ref_first": m_ba,
+                    "swap_margin_diff": round(s_diff, 3),
+                    "dim_margins": avg_dims,
                     "advocate_cand": p_ab.get("advocate_A", ""),
                     "skeptic_cand": p_ab.get("skeptic_A", ""),
+                    "tradeoff_explanation": p_ab.get("tradeoff_explanation", "") or p_ba.get("tradeoff_explanation", ""),
                     "verdict_reason": p_ab.get("verdict_reason", "") or p_ba.get("verdict_reason", ""),
                 }
             )
         elif runs:
             job0, p0, _ = runs[0]
             c_is_a = bool(job0["cand_is_a"])
-            c_won, c_margin = _parse_signed(p0, c_is_a)
+            c_won, c_margin, dm0 = _parse_signed(p0, c_is_a)
+            for d, v in dm0.items():
+                dim_buckets[d].append(v)
             consistent_cnt += 1
             win_credits += 1.0 if c_won else 0.0
             margins.append(c_margin)
@@ -1049,13 +1117,21 @@ def run_direct_pairwise_verification(
                     "outcome": "WIN" if c_won else "LOSS",
                     "position_consistent": True,
                     "cand_margin": c_margin,
+                    "swap_margin_diff": 0.0,
+                    "dim_margins": {d: round(v, 3) for d, v in dm0.items()},
                     "advocate_cand": p0.get("advocate_A" if c_is_a else "advocate_B", ""),
                     "skeptic_cand": p0.get("skeptic_A" if c_is_a else "skeptic_B", ""),
+                    "tradeoff_explanation": p0.get("tradeoff_explanation", ""),
                     "verdict_reason": p0.get("verdict_reason", ""),
                 }
             )
 
     n_a = max(len(anchor_refs), 1)
+    dim_means = {
+        d: round(float(np.mean(vals)), 3)
+        for d, vals in dim_buckets.items()
+        if vals
+    }
     return DirectPairwiseResult(
         candidate_key=candidate_key,
         model=f"{evaluator.provider}:{evaluator.model}",
@@ -1067,4 +1143,207 @@ def run_direct_pairwise_verification(
         bidirectional=bidirectional,
         swap_consistency_rate=float(consistent_cnt / n_a),
         total_latency_s=round(total_lat, 3),
+        dim_margin_means=dim_means,
+        mean_swap_margin_diff=round(float(np.mean(swap_diffs)), 3) if swap_diffs else 0.0,
+        max_swap_margin_diff=round(float(np.max(swap_diffs)), 3) if swap_diffs else 0.0,
+        era_normalized=era_normalized,
     )
+
+
+# ---------------------------------------------------------------------------
+# Listwise vs. Pairwise Consistency Audit & Targeted Conflict Adjudication
+# ---------------------------------------------------------------------------
+
+CONFLICT_AUDIT_SYSTEM_PROMPT = """You are a Senior Program Chair auditing disagreements between two blind evaluation signals on the same manuscript:
+1. Listwise Ranking (global cohort ranking across K+1 anonymized papers from technical dossiers).
+2. Direct Full-Paper Pairwise Comparison (head-to-head A/B and B/A duels between the candidate and each peer).
+
+For each flagged conflict, diagnose WHY the two signals diverged (or why swapping A/B order flipped the verdict), and state which signal is more trustworthy for that specific pair. Be concise, analytical, and evidence-grounded. Output ONLY a valid JSON object."""
+
+
+def compute_consistency_audit(
+    rank_res: ComparativeRankResult,
+    pairwise_res: DirectPairwiseResult | None,
+    *,
+    evaluator: BaseOfflineEvaluator | None = None,
+    ref_titles: dict[str, str] | None = None,
+    checkpoint: CheckpointStore | None = None,
+    max_adjudications: int = 4,
+) -> dict[str, Any]:
+    """Cross-validate Listwise ranking against Direct Pairwise comparisons and adjudicate conflicts."""
+    if pairwise_res is None or not pairwise_res.anchor_details:
+        return {
+            "status": "no_pairwise",
+            "n_compared": 0,
+            "n_decisive": 0,
+            "n_agree": 0,
+            "n_disagree": 0,
+            "ranking_agreement": None,
+            "spearman_rank_vs_margin": None,
+            "swap_consistency_rate": None,
+            "mean_swap_margin_diff": None,
+            "max_swap_margin_diff": None,
+            "conflicts": [],
+        }
+
+    from scipy.stats import spearmanr
+
+    cand_rank = float(rank_res.dim_mean_ranks.get("overall", 0.0))
+    ref_ranks = dict(getattr(rank_res, "ref_mean_ranks_overall", None) or {})
+    titles = ref_titles or {}
+
+    n_compared = len(pairwise_res.anchor_details)
+    n_decisive = 0
+    n_agree = 0
+    n_disagree = 0
+    corr_ref_ranks: list[float] = []
+    corr_margins: list[float] = []
+    conflicts: list[dict[str, Any]] = []
+
+    for d in pairwise_res.anchor_details:
+        ref_key = str(d.get("ref_key") or "")
+        outcome = str(d.get("outcome") or ("WIN" if d.get("cand_won") else "LOSS")).upper()
+        cand_margin = float(d.get("cand_margin", 0.0))
+        s_diff = float(d.get("swap_margin_diff", 0.0))
+        pos_ok = bool(d.get("position_consistent", True))
+        r_rank = ref_ranks.get(ref_key)
+
+        if r_rank is not None:
+            r_rank_f = float(r_rank)
+            corr_ref_ranks.append(r_rank_f)
+            corr_margins.append(cand_margin)
+        else:
+            r_rank_f = None
+
+        conflict_type: str | None = None
+        if outcome in ("WIN", "LOSS") and r_rank_f is not None and abs(cand_rank - r_rank_f) > 0.05:
+            n_decisive += 1
+            listwise_cand_better = cand_rank < r_rank_f
+            pairwise_cand_better = outcome == "WIN"
+            if listwise_cand_better == pairwise_cand_better:
+                n_agree += 1
+            else:
+                n_disagree += 1
+                conflict_type = "listwise_pairwise_mismatch"
+        elif outcome == "TIE" or not pos_ok:
+            conflict_type = "order_flip_tie"
+        elif s_diff >= 2.0:
+            conflict_type = "margin_instability"
+
+        if conflict_type is not None:
+            conflicts.append(
+                {
+                    "ref_key": ref_key,
+                    "ref_title": titles.get(ref_key, ref_key),
+                    "conflict_type": conflict_type,
+                    "cand_listwise_rank": round(cand_rank, 2),
+                    "ref_listwise_rank": round(r_rank_f, 2) if r_rank_f is not None else None,
+                    "pairwise_outcome": outcome,
+                    "cand_margin": round(cand_margin, 3),
+                    "margin_cand_first": d.get("margin_cand_first"),
+                    "margin_ref_first": d.get("margin_ref_first"),
+                    "swap_margin_diff": round(s_diff, 3),
+                    "dim_margins": d.get("dim_margins") or {},
+                    "tradeoff_explanation": str(d.get("tradeoff_explanation") or "").strip(),
+                    "verdict_reason": str(d.get("verdict_reason") or "").strip(),
+                    "adjudication_explanation": "",
+                    "recommended_signal": "",
+                }
+            )
+
+    ranking_agreement = round(float(n_agree / n_decisive), 4) if n_decisive > 0 else 1.0
+    spearman_rho: float | None = None
+    if len(corr_ref_ranks) >= 3 and np.std(corr_ref_ranks) > 1e-9 and np.std(corr_margins) > 1e-9:
+        rho, _ = spearmanr(corr_ref_ranks, corr_margins)
+        if np.isfinite(rho):
+            spearman_rho = round(float(rho), 4)
+
+    # Sort conflicts so genuine Listwise/Pairwise mismatches come first
+    prio = {"listwise_pairwise_mismatch": 0, "order_flip_tie": 1, "margin_instability": 2}
+    conflicts.sort(key=lambda c: (prio.get(c["conflict_type"], 9), -abs(c["cand_margin"])))
+
+    # Optional targeted 1-call Conflict Adjudication explaining top conflicts
+    if evaluator is not None and conflicts and max_adjudications > 0:
+        to_adj = conflicts[:max_adjudications]
+        summary_rows = []
+        for idx_c, c in enumerate(to_adj, start=1):
+            summary_rows.append(
+                {
+                    "index": idx_c,
+                    "ref_key": c["ref_key"],
+                    "conflict_type": c["conflict_type"],
+                    "cand_listwise_rank": c["cand_listwise_rank"],
+                    "ref_listwise_rank": c["ref_listwise_rank"],
+                    "pairwise_outcome": c["pairwise_outcome"],
+                    "cand_margin": c["cand_margin"],
+                    "margin_cand_first": c["margin_cand_first"],
+                    "margin_ref_first": c["margin_ref_first"],
+                    "dim_margins": c["dim_margins"],
+                    "tradeoff_explanation": c["tradeoff_explanation"],
+                    "verdict_reason": c["verdict_reason"],
+                }
+            )
+        adj_sig = hashlib.sha256(
+            json.dumps(summary_rows, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:20]
+        ck = CheckpointStore.make_key(
+            "consistency_audit_v1",
+            evaluator.provider,
+            evaluator.model,
+            adj_sig,
+        )
+        cached = checkpoint.get(ck) if checkpoint is not None else None
+        parsed_adj: dict[str, Any] | None = None
+        if isinstance(cached, dict) and isinstance(cached.get("parsed"), dict):
+            parsed_adj = cached["parsed"]
+        else:
+            user_prompt = (
+                "Audit the following Listwise-vs-Pairwise conflicts and order-flip instabilities.\n"
+                'Return ONLY a JSON object: {"adjudications": [{"ref_key": "<exact ref_key>", '
+                '"recommended_signal": "pairwise" | "listwise" | "borderline_tie", '
+                '"explanation": "1-2 concise sentences explaining why the signals diverged and which to trust"}]}\n\n'
+                f"Candidate Listwise overall rank: #{cand_rank:.2f} / {rank_res.k_refs + 1}\n"
+                f"Candidate Listwise dimension percentiles: {json.dumps({k: round(v, 3) for k, v in rank_res.dim_percentiles.items()})}\n"
+                f"Flagged conflicts:\n{json.dumps(summary_rows, indent=2)}\n"
+            )
+            try:
+                resp = evaluator.complete_json(
+                    CONFLICT_AUDIT_SYSTEM_PROMPT,
+                    user_prompt,
+                    temperature=0.0,
+                    max_tokens=1000,
+                    retries=2,
+                )
+                if isinstance(resp.parsed, dict):
+                    parsed_adj = resp.parsed
+                    if checkpoint is not None:
+                        checkpoint.put(ck, {"parsed": parsed_adj, "latency_s": resp.latency_s})
+            except Exception:
+                parsed_adj = None
+
+        if isinstance(parsed_adj, dict) and isinstance(parsed_adj.get("adjudications"), list):
+            adj_by_key = {
+                str(a.get("ref_key") or ""): a
+                for a in parsed_adj["adjudications"]
+                if isinstance(a, dict)
+            }
+            for c in to_adj:
+                hit = adj_by_key.get(c["ref_key"])
+                if hit:
+                    c["adjudication_explanation"] = str(hit.get("explanation") or "").strip()
+                    c["recommended_signal"] = str(hit.get("recommended_signal") or "").strip()
+
+    return {
+        "status": "audited",
+        "n_compared": n_compared,
+        "n_decisive": n_decisive,
+        "n_agree": n_agree,
+        "n_disagree": n_disagree,
+        "ranking_agreement": ranking_agreement,
+        "spearman_rank_vs_margin": spearman_rho,
+        "swap_consistency_rate": round(float(pairwise_res.swap_consistency_rate), 4),
+        "mean_swap_margin_diff": round(float(pairwise_res.mean_swap_margin_diff), 3),
+        "max_swap_margin_diff": round(float(pairwise_res.max_swap_margin_diff), 3),
+        "n_conflicts": len(conflicts),
+        "conflicts": conflicts,
+    }
