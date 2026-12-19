@@ -228,6 +228,7 @@ def search_oral_peers(
     allow_spotlight_fallback: bool = True,
     min_required: int = ORAL_K,
     allowed_tiers: frozenset[str] | None = None,
+    rerank_model: str | None = None,
 ) -> tuple[dict | None, list[dict], frozenset[str]]:
     """Search the local preset catalog for top-tier Award/Oral peers (with optional Spotlight fallback)."""
     expected_year = ref_year if ref_year is not None else (target_year - 1 if target_year else None)
@@ -243,6 +244,7 @@ def search_oral_peers(
             candidate_title=candidate.title,
             balanced_tiers=False,
             allowed_tiers=tiers,
+            rerank_model=rerank_model,
         )
         if preset is None or (expected_year is not None and int(preset["year"]) != expected_year):
             return None, []
@@ -277,6 +279,27 @@ def closest_pool(
     )
     if len(pool.valid_refs) <= k:
         return pool
+    # Preserve semantic 4D rerank order when peers carry rerank_score provenance
+    if provenance and any(
+        isinstance(provenance.get(Path(p.source_path).name, {}).get("rerank_score"), (int, float))
+        for p in pool.valid_refs
+        if p.source_path
+    ):
+        ranked = sorted(
+            range(len(pool.valid_refs)),
+            key=lambda i: (
+                0 if provenance.get(Path(pool.valid_refs[i].source_path).name, {}).get("rerank_score") is not None else 1,
+                -float(provenance.get(Path(pool.valid_refs[i].source_path).name, {}).get("relevance_4d_score") or provenance.get(Path(pool.valid_refs[i].source_path).name, {}).get("rerank_score") or 0),
+                -float(provenance.get(Path(pool.valid_refs[i].source_path).name, {}).get("similarity") or 0),
+            ),
+        )
+        return audit_reference_pool(
+            candidate,
+            [pool.valid_refs[i] for i in ranked[:k]],
+            required_k=k,
+            min_pages=min_pages,
+            peer_provenance=provenance,
+        )
     corpus = [_topic(p) for p in [candidate, *pool.valid_refs]]
     try:
         vectors = TfidfVectorizer(
@@ -328,6 +351,7 @@ def oral_references(
     k: int = ORAL_K,
     award_quota: int = AWARD_QUOTA,
     allow_spotlight_fallback: bool = True,
+    rerank_model: str | None = None,
 ) -> tuple[PoolAuditResult, str]:
     """Assemble K disjoint top-tier peers: up to `award_quota` official Best/Award papers
     plus the closest same-field Oral (or Spotlight fallback) peers.
@@ -501,6 +525,7 @@ def oral_references(
                 allow_spotlight_fallback=False,
                 min_required=need_other,
                 allowed_tiers=ORAL_ONLY_TIERS,
+                rerank_model=rerank_model,
             )
             matches = [p for p in matches if _distinct(p)]
             if len(matches) < need_other and allow_spotlight_fallback:
@@ -513,6 +538,7 @@ def oral_references(
                     allow_spotlight_fallback=False,
                     min_required=need_other,
                     allowed_tiers=spot_tiers,
+                    rerank_model=rerank_model,
                 )
                 matches = [p for p in matches if _distinct(p)]
             if len(matches) < need_other and allow_spotlight_fallback:
@@ -531,12 +557,14 @@ def oral_references(
                         s_preset, s_matches, s_tiers = search_oral_peers(
                             candidate, sis, ref_year=year, top_k=max(24, need_other * 3),
                             allow_spotlight_fallback=False, min_required=1, allowed_tiers=ORAL_ONLY_TIERS,
+                            rerank_model=rerank_model,
                         )
                         s_matches = [p for p in s_matches if _distinct(p)]
                         if s_preset is not None and s_matches:
                             s_res = download_preset_peers(
                                 s_preset, s_matches, k=need_other - len(other_refs) + 2,
                                 cache_dir=directory, max_attempts=max(12, len(s_matches)), timeout=15,
+                                preserve_rank_order=True if rerank_model else None,
                             )
                             prov_now = read_peer_provenance(directory)
                             other_refs.extend(
@@ -557,6 +585,7 @@ def oral_references(
                         allow_spotlight_fallback=False,
                         min_required=need_other - len(other_refs),
                         allowed_tiers=MAIN_TIERS,
+                        rerank_model=rerank_model,
                     )
                     matches = [p for p in matches if _distinct(p)]
             if need_other > len(other_refs) and preset is not None and len(matches) >= (need_other - len(other_refs)):
@@ -568,6 +597,7 @@ def oral_references(
                     cache_dir=directory,
                     max_attempts=max(24, rem * 3),
                     timeout=15,
+                    preserve_rank_order=True if rerank_model else None,
                 )
                 prov_now = read_peer_provenance(directory)
                 other_refs.extend(

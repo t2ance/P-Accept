@@ -647,27 +647,68 @@ def format_report_markdown(
 
     if protocol_audit and protocol_audit.get("references"):
         ref_ranks_map = getattr(rank_res, "ref_mean_ranks_overall", None) or {}
-        lines.extend(
-            [
-                "",
-                "---",
-                "",
-                "## Reference Pool & Protocol Receipt",
-                "",
-                "| # | Prior-Year Accepted Peer | Tier | Blind Rank | Pages | Topic Sim | Source |",
-                "| :---: | :--- | :---: | :---: | :---: | :---: | :--- |",
-            ]
+        has_4d_meta = any(
+            isinstance(r.get("relevance_4d"), dict) or r.get("contribution_type")
+            for r in protocol_audit["references"]
         )
-        for idx_r, ref_info in enumerate(protocol_audit["references"], start=1):
-            r_title = str(ref_info.get("title") or ref_info.get("paper_id") or "—").replace("|", "/")
-            r_tier = str(ref_info.get("tier") or "—").title() if ref_info.get("tier") else "—"
-            r_pid = str(ref_info.get("paper_id") or "")
-            r_rank_val = ref_ranks_map.get(r_pid)
-            r_rank = f"`#{float(r_rank_val):.1f}`" if r_rank_val is not None else "—"
-            r_pages = ref_info.get("pages") or "—"
-            r_sim = float(ref_info.get("topic_similarity", 0.0))
-            r_source = PEER_SOURCE_LABELS.get(ref_info.get("provenance"), PEER_SOURCE_LABELS["local_pdf"])[0]
-            lines.append(f"| {idx_r} | {r_title} | {r_tier} | {r_rank} | {r_pages} | `{r_sim:.3f}` | {r_source} |")
+        if has_4d_meta:
+            lines.extend(
+                [
+                    "",
+                    "---",
+                    "",
+                    "## Reference Pool & Protocol Receipt",
+                    "",
+                    "| # | Prior-Year Accepted Peer | Tier | Type | 4D Rel (T/P/M/C) | Blind Rank | Pages | Source |",
+                    "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
+                ]
+            )
+            for idx_r, ref_info in enumerate(protocol_audit["references"], start=1):
+                r_title = str(ref_info.get("title") or ref_info.get("paper_id") or "—").replace("|", "/")
+                r_tier = str(ref_info.get("tier") or "—").title() if ref_info.get("tier") else "—"
+                r_ctype = str(ref_info.get("contribution_type") or "—").replace("_", " ")
+                r4d = ref_info.get("relevance_4d")
+                r4d_s = ref_info.get("relevance_4d_score")
+                if isinstance(r4d, dict) and r4d_s is not None:
+                    r_rel = (
+                        f"`{float(r4d_s):.2f}` "
+                        f"({int(round(float(r4d.get('topic', 0))))}/"
+                        f"{int(round(float(r4d.get('problem', 0))))}/"
+                        f"{int(round(float(r4d.get('method', 0))))}/"
+                        f"{int(round(float(r4d.get('contribution', 0))))})"
+                    )
+                else:
+                    r_rel = f"`{float(ref_info.get('topic_similarity', 0.0)):.3f}`"
+                r_pid = str(ref_info.get("paper_id") or "")
+                r_rank_val = ref_ranks_map.get(r_pid)
+                r_rank = f"`#{float(r_rank_val):.1f}`" if r_rank_val is not None else "—"
+                r_pages = ref_info.get("pages") or "—"
+                r_source = PEER_SOURCE_LABELS.get(ref_info.get("provenance"), PEER_SOURCE_LABELS["local_pdf"])[0]
+                lines.append(
+                    f"| {idx_r} | {r_title} | {r_tier} | {r_ctype} | {r_rel} | {r_rank} | {r_pages} | {r_source} |"
+                )
+        else:
+            lines.extend(
+                [
+                    "",
+                    "---",
+                    "",
+                    "## Reference Pool & Protocol Receipt",
+                    "",
+                    "| # | Prior-Year Accepted Peer | Tier | Blind Rank | Pages | Topic Sim | Source |",
+                    "| :---: | :--- | :---: | :---: | :---: | :---: | :--- |",
+                ]
+            )
+            for idx_r, ref_info in enumerate(protocol_audit["references"], start=1):
+                r_title = str(ref_info.get("title") or ref_info.get("paper_id") or "—").replace("|", "/")
+                r_tier = str(ref_info.get("tier") or "—").title() if ref_info.get("tier") else "—"
+                r_pid = str(ref_info.get("paper_id") or "")
+                r_rank_val = ref_ranks_map.get(r_pid)
+                r_rank = f"`#{float(r_rank_val):.1f}`" if r_rank_val is not None else "—"
+                r_pages = ref_info.get("pages") or "—"
+                r_sim = float(ref_info.get("topic_similarity", 0.0))
+                r_source = PEER_SOURCE_LABELS.get(ref_info.get("provenance"), PEER_SOURCE_LABELS["local_pdf"])[0]
+                lines.append(f"| {idx_r} | {r_title} | {r_tier} | {r_rank} | {r_pages} | `{r_sim:.3f}` | {r_source} |")
 
     lines.extend(
         [

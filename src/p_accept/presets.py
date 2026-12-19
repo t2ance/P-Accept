@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import re
+import sys
 import tempfile
 import unicodedata
 import urllib.parse
@@ -75,6 +76,26 @@ _OPENREVIEW_HEADERS = {
 _FEATURED_TIERS = {"award", "oral", "spotlight"}
 _HTTP_ERRORS = (OSError, ValueError, http.client.HTTPException)
 _HEADERS = {"User-Agent": "P-Accept (academic research tool)"}
+_RETRIEVAL_CACHE_VERSION = "v2_4dim"
+_DIRECT_RERANK_MAX_POOL = 260
+CONTRIBUTION_TYPES = (
+    "empirical_study",
+    "benchmark_dataset",
+    "algorithm_method",
+    "theory",
+    "system_infra",
+    "survey_position",
+)
+_RELEVANCE_4D_WEIGHTS = {
+    "topic": 0.30,
+    "problem": 0.30,
+    "method": 0.20,
+    "contribution": 0.20,
+}
+_COMPATIBLE_CONTRIB_PAIRS = frozenset({
+    frozenset({"empirical_study", "benchmark_dataset"}),
+    frozenset({"algorithm_method", "system_infra"}),
+})
 
 
 def _presets_dir() -> Path:
@@ -138,6 +159,388 @@ def title_jaccard(first: set[str], second: set[str]) -> float:
     return len(first & second) / len(union) if union else 0.0
 
 
+def _light_stem(text: str) -> str:
+    """Normalize simple English inflections so 'judges' matches 'judge' and 'attributes' matches 'attribute'."""
+    tokens = re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKC", text).casefold())
+    stemmed: list[str] = []
+    for word in tokens:
+        if len(word) > 5 and word.endswith("ies"):
+            word = word[:-3] + "y"
+        elif len(word) > 4 and word.endswith("ing"):
+            word = word[:-3]
+        elif len(word) > 4 and word.endswith("ed"):
+            word = word[:-2]
+        elif len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        stemmed.append(word)
+    return " ".join(stemmed)
+
+
+def _hybrid_lexical_scores(
+    papers: list[dict],
+    candidate_text: str,
+    candidate_title: str = "",
+    *,
+    expanded_terms: list[str] | None = None,
+    target_areas: set[str] | None = None,
+) -> np.ndarray:
+    """Score catalog papers via stemmed word + char n-gram TF-IDF with optional area/query expansion."""
+    if len(papers) <= 5 and not expanded_terms and not target_areas:
+        documents = []
+        for paper in papers:
+            title = paper.get("title") or ""
+            keywords = paper.get("keywords") or ""
+            if isinstance(keywords, list):
+                keywords = " ".join(keywords)
+            documents.append(f"{title} {title} {paper.get('area') or ''} {keywords}")
+        query = f"{candidate_title} {candidate_title} {candidate_text[:3000]}"
+        vectorizer = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=25000)
+        try:
+            matrix = vectorizer.fit_transform(documents)
+        except ValueError as exc:
+            if "empty vocabulary" not in str(exc):
+                raise
+            return np.zeros(len(papers))
+        return (vectorizer.transform([query]) @ matrix.T).toarray().ravel()
+
+    stem_docs: list[str] = []
+    raw_docs: list[str] = []
+    for paper in papers:
+        title = paper.get("title") or ""
+        keywords = paper.get("keywords") or ""
+        if isinstance(keywords, list):
+            keywords = " ".join(keywords)
+        area = paper.get("area") or ""
+        stem_docs.append(_light_stem(f"{title} {title} {keywords} {keywords} {area}"))
+        raw_docs.append(f"{title} {keywords} {area}")
+
+    base_query = f"{candidate_title} {candidate_title} {candidate_text[:3000]}"
+    stem_query = _light_stem(base_query)
+    try:
+        v_word = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", sublinear_tf=True, max_features=35000)
+        m_word = v_word.fit_transform(stem_docs)
+        s_word = (v_word.transform([stem_query]) @ m_word.T).toarray().ravel()
+    except ValueError as exc:
+        if "empty vocabulary" not in str(exc):
+            raise
+        return np.zeros(len(papers))
+
+    if expanded_terms:
+        exp_query = _light_stem(" ".join(expanded_terms))
+        s_exp = (v_word.transform([exp_query]) @ m_word.T).toarray().ravel()
+        scores = 0.45 * s_word + 0.55 * s_exp
+    else:
+        try:
+            v_char = TfidfVectorizer(analyzer="char_wb", ngram_range=(4, 5), sublinear_tf=True, max_features=40000)
+            m_char = v_char.fit_transform(raw_docs)
+            s_char = (v_char.transform([base_query]) @ m_char.T).toarray().ravel()
+            scores = 0.65 * s_word + 0.35 * s_char
+        except ValueError:
+            scores = s_word
+
+    if target_areas:
+        norm_targets = {a.casefold() for a in target_areas if a}
+        boost = np.array(
+            [0.04 if str(paper.get("area") or "").casefold() in norm_targets else 0.0 for paper in papers]
+        )
+        scores = scores + boost
+    return scores
+
+
+def _retrieval_cache_path() -> Path:
+    return Path.home() / ".cache" / "p-accept" / "retrieval_cache.json"
+
+
+def _read_retrieval_cache(cache_key: str) -> dict | None:
+    path = _retrieval_cache_path()
+    try:
+        store = json.loads(path.read_text(encoding="utf-8"))
+        val = store.get(cache_key)
+        return val if isinstance(val, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_retrieval_cache(cache_key: str, value: dict) -> None:
+    path = _retrieval_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        store = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(store, dict):
+            store = {}
+    except (OSError, ValueError):
+        store = {}
+    store[cache_key] = value
+    _cache_pdf(path, (json.dumps(store, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+def _normalize_contribution_type(raw: object) -> str:
+    val = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if val in CONTRIBUTION_TYPES:
+        return val
+    aliases = {
+        "empirical": "empirical_study",
+        "analysis": "empirical_study",
+        "evaluation": "empirical_study",
+        "benchmark": "benchmark_dataset",
+        "dataset": "benchmark_dataset",
+        "method": "algorithm_method",
+        "algorithm": "algorithm_method",
+        "theoretical": "theory",
+        "system": "system_infra",
+        "infrastructure": "system_infra",
+        "survey": "survey_position",
+        "position": "survey_position",
+    }
+    for k, v in aliases.items():
+        if k in val:
+            return v
+    return "algorithm_method"
+
+
+def compute_4d_relevance_score(
+    scores_4d: dict[str, float],
+    *,
+    cand_contrib_type: str | None = None,
+    peer_contrib_type: str | None = None,
+) -> float:
+    """Compute weighted 4D relevance in [1.0, 5.0] with a soft cross-contribution-type penalty."""
+    total = 0.0
+    for dim, w in _RELEVANCE_4D_WEIGHTS.items():
+        v = float(scores_4d.get(dim, 3.0))
+        v = max(1.0, min(5.0, v))
+        total += w * v
+    if cand_contrib_type and peer_contrib_type:
+        c_t = _normalize_contribution_type(cand_contrib_type)
+        p_t = _normalize_contribution_type(peer_contrib_type)
+        if c_t != p_t:
+            if frozenset({c_t, p_t}) in _COMPATIBLE_CONTRIB_PAIRS:
+                total -= 0.12
+            else:
+                total -= 0.40
+    return round(max(1.0, min(5.0, total)), 4)
+
+
+def _semantic_rerank_papers(
+    papers: list[dict],
+    candidate_text: str,
+    candidate_title: str,
+    *,
+    venue: str,
+    ref_year: int,
+    top_k: int,
+    rerank_model: str,
+    allowed_tiers: frozenset[str] | None,
+) -> list[dict] | None:
+    """Two-stage 4D semantic peer retrieval: LLM query+profile expansion + 4-dimension LLM reranking."""
+    from p_accept.evaluators import create_evaluator
+
+    tier_sig = ",".join(sorted(allowed_tiers)) if allowed_tiers else "all"
+    key_payload = json.dumps(
+        {
+            "v": _RETRIEVAL_CACHE_VERSION,
+            "model": rerank_model,
+            "venue": venue,
+            "year": ref_year,
+            "tiers": tier_sig,
+            "n_papers": len(papers),
+            "title": candidate_title.strip()[:300],
+            "text": candidate_text.strip()[:2500],
+        },
+        sort_keys=True,
+    )
+    cache_key = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:24]
+    cached = _read_retrieval_cache(cache_key)
+
+    candidate_tokens = title_tokens(candidate_title)
+    eligible = [
+        p for p in papers
+        if not (candidate_tokens and title_jaccard(candidate_tokens, title_tokens(p.get("title") or "")) >= 0.80)
+    ]
+    if not eligible:
+        return []
+
+    by_id: dict[str, dict] = {}
+    for idx, p in enumerate(eligible):
+        pid = str(p.get("id") or f"idx_{idx}")
+        by_id[pid] = p
+
+    selected_items: list[dict] | None = None
+    cand_contrib_type: str | None = None
+    if cached and isinstance(cached.get("selected"), list):
+        selected_items = cached["selected"]
+        cand_contrib_type = cached.get("candidate_contribution_type")
+    else:
+        evaluator = create_evaluator(rerank_model, reasoning_effort="low")
+        expanded_terms: list[str] = []
+        target_areas: set[str] = set()
+        if len(eligible) <= _DIRECT_RERANK_MAX_POOL:
+            recall_pool = eligible
+        else:
+            areas = sorted({str(p.get("area") or "") for p in eligible if p.get("area")})
+            area_block = f"\nAllowed venue areas:\n{json.dumps(areas, indent=2)}\n" if areas else ""
+            exp_prompt = (
+                f"You are an academic retrieval query planner for {venue} {ref_year} peer matching.\n"
+                "Given the candidate paper below, output ONLY a JSON object with:\n"
+                '- "contribution_type": one of ["empirical_study", "benchmark_dataset", "algorithm_method", '
+                '"theory", "system_infra", "survey_position"]\n'
+                '- "query_terms": list of 20 concise subfield, research-problem, method, and benchmark phrases '
+                "(including close synonyms that peers in the exact same research area use in titles or keywords)\n"
+                '- "target_areas": list of 2-4 most relevant areas from the allowed list (or [] if none provided).\n'
+                f"{area_block}\n"
+                f"Candidate title: {candidate_title}\n"
+                f"Candidate excerpt:\n{candidate_text[:2500]}\n"
+            )
+            exp_resp = evaluator.complete_json(
+                "Output only a valid JSON object for academic literature query expansion.",
+                exp_prompt,
+                temperature=0.0,
+                max_tokens=850,
+                retries=2,
+            )
+            if isinstance(exp_resp.parsed, dict):
+                expanded_terms = [str(t) for t in (exp_resp.parsed.get("query_terms") or []) if str(t).strip()]
+                target_areas = {str(a) for a in (exp_resp.parsed.get("target_areas") or []) if str(a).strip()}
+                if exp_resp.parsed.get("contribution_type"):
+                    cand_contrib_type = _normalize_contribution_type(exp_resp.parsed.get("contribution_type"))
+
+            scores_total = _hybrid_lexical_scores(
+                eligible, candidate_text, candidate_title,
+                expanded_terms=expanded_terms, target_areas=target_areas,
+            )
+            scores_exp = (
+                _hybrid_lexical_scores(eligible, candidate_text, candidate_title, expanded_terms=expanded_terms)
+                if expanded_terms
+                else scores_total
+            )
+            seen_idx: set[int] = set()
+            recall_pool = []
+            for idx in list(np.argsort(-scores_total, kind="stable")[:80]) + list(np.argsort(-scores_exp, kind="stable")[:40]):
+                idx_i = int(idx)
+                if idx_i not in seen_idx:
+                    seen_idx.add(idx_i)
+                    recall_pool.append(eligible[idx_i])
+                if len(recall_pool) >= 100:
+                    break
+
+        want_n = min(len(recall_pool), max(top_k, 25))
+        lines: list[str] = []
+        for rank_i, p in enumerate(recall_pool, start=1):
+            pid = str(p.get("id") or f"idx_{rank_i}")
+            area = str(p.get("area") or "")[:35]
+            kw = p.get("keywords") or ""
+            if isinstance(kw, list):
+                kw = ", ".join(kw)
+            kw_s = str(kw)[:90]
+            tier_s = str(p.get("tier") or "")
+            lines.append(f"{rank_i}. [{pid}] ({tier_s} | {area}) {p.get('title') or ''} | kw: {kw_s}")
+
+        rerank_prompt = (
+            f"You are a Senior Area Chair selecting the {want_n} MOST RELEVANT same-subfield {venue} {ref_year} "
+            "peer papers to serve as blind evaluation benchmarks for a candidate manuscript.\n\n"
+            f"Candidate Title: {candidate_title}\n"
+            f"Candidate Abstract / Excerpt:\n{candidate_text[:2500]}\n\n"
+            "Score each selected paper on FOUR 1-5 dimensions:\n"
+            "  - topic (1-5): subfield and domain alignment\n"
+            "  - problem (1-5): exact research question / task / failure mode alignment\n"
+            "  - method (1-5): methodology / experimental design / analytical paradigm alignment\n"
+            "  - contribution (1-5): contribution-type match (empirical study vs empirical study, method vs method, theory vs theory)\n"
+            "Also classify each paper's primary contribution_type from:\n"
+            '  ["empirical_study", "benchmark_dataset", "algorithm_method", "theory", "system_infra", "survey_position"].\n\n'
+            "Strict Selection Criteria:\n"
+            "- Prioritize papers matching BOTH the exact research problem AND contribution structure.\n"
+            "- STRICTLY REJECT cross-domain lexical false positives (e.g., unrelated vision/video/robotics/medical papers "
+            "matching a generic word like 'attributes', 'steering', 'understanding', or 'judge').\n"
+            '- Return ONLY a JSON object:\n'
+            '  {"candidate_contribution_type": "<type>", "selected": [{"id": "<exact id>", "topic": 5, "problem": 5, '
+            '"method": 4, "contribution": 5, "contribution_type": "<type>", "reason": "8-12 word reason"}]}\n'
+            f"listing up to {want_n} distinct IDs ordered from most to least relevant.\n\n"
+            f"Candidate Pool ({len(recall_pool)} {venue} {ref_year} accepted papers):\n"
+            + "\n".join(lines)
+        )
+        rr_resp = evaluator.complete_json(
+            "Output only a valid JSON object ranking the most relevant same-subfield peer papers on 4 dimensions.",
+            rerank_prompt,
+            temperature=0.0,
+            max_tokens=3200,
+            retries=2,
+        )
+        if isinstance(rr_resp.parsed, dict) and isinstance(rr_resp.parsed.get("selected"), list):
+            selected_items = rr_resp.parsed["selected"]
+            if rr_resp.parsed.get("candidate_contribution_type"):
+                cand_contrib_type = _normalize_contribution_type(rr_resp.parsed.get("candidate_contribution_type"))
+            _write_retrieval_cache(
+                cache_key,
+                {
+                    "candidate_contribution_type": cand_contrib_type,
+                    "selected": selected_items,
+                    "expanded_terms": expanded_terms,
+                    "target_areas": sorted(target_areas),
+                },
+            )
+
+    if not selected_items:
+        return None
+
+    def _dim_val(item: dict, key: str, fallback: float) -> float:
+        raw = item.get(key)
+        if raw is None:
+            return fallback
+        try:
+            return max(1.0, min(5.0, float(raw)))
+        except (TypeError, ValueError):
+            return fallback
+
+    scored_rows: list[tuple[float, int, dict]] = []
+    used_ids: set[str] = set()
+    for pos, item in enumerate(selected_items):
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "").strip()
+        if not pid or pid in used_ids or pid not in by_id:
+            continue
+        used_ids.add(pid)
+        fallback = _dim_val(item, "score", 4.0)
+        rel_4d = {
+            "topic": round(_dim_val(item, "topic", fallback), 2),
+            "problem": round(_dim_val(item, "problem", fallback), 2),
+            "method": round(_dim_val(item, "method", fallback), 2),
+            "contribution": round(_dim_val(item, "contribution", fallback), 2),
+        }
+        peer_ctype = (
+            _normalize_contribution_type(item.get("contribution_type"))
+            if item.get("contribution_type")
+            else None
+        )
+        composite = compute_4d_relevance_score(
+            rel_4d,
+            cand_contrib_type=cand_contrib_type,
+            peer_contrib_type=peer_ctype,
+        )
+        scored_rows.append(
+            (
+                composite,
+                pos,
+                {
+                    **by_id[pid],
+                    "rerank_score": int(round(composite)),
+                    "relevance_4d": rel_4d,
+                    "relevance_4d_score": composite,
+                    **({"contribution_type": peer_ctype} if peer_ctype else {}),
+                    **({"candidate_contribution_type": cand_contrib_type} if cand_contrib_type else {}),
+                    "rerank_reason": str(item.get("reason") or "").strip(),
+                },
+            )
+        )
+
+    scored_rows.sort(key=lambda row: (-row[0], row[1]))
+    ranked: list[dict] = []
+    for pos, (composite, _, row) in enumerate(scored_rows):
+        sim_val = round(max(0.50, min(0.96, 0.50 + 0.092 * composite - 0.004 * pos)), 4)
+        ranked.append({**row, "similarity": sim_val})
+    return ranked if ranked else None
+
+
 def search_preset_peers(
     candidate_text: str,
     venue: str,
@@ -148,8 +551,9 @@ def search_preset_peers(
     candidate_title: str = "",
     balanced_tiers: bool = True,
     allowed_tiers: frozenset[str] | None = None,
+    rerank_model: str | None = None,
 ) -> tuple[dict | None, list[dict]]:
-    """Rank the accepted catalog by local TF-IDF cosine similarity."""
+    """Rank the accepted catalog by 4D semantic LLM reranking (when enabled) or hybrid lexical similarity."""
     preset = resolve_preset(venue, target_year=target_year, ref_year=ref_year)
     if preset is None or top_k <= 0:
         return preset, []
@@ -161,24 +565,6 @@ def search_preset_peers(
     if not papers:
         return preset, []
 
-    documents = []
-    for paper in papers:
-        title = paper.get("title") or ""
-        keywords = paper.get("keywords") or ""
-        if isinstance(keywords, list):
-            keywords = " ".join(keywords)
-        documents.append(f"{title} {title} {paper.get('area') or ''} {keywords}")
-    query = f"{candidate_title} {candidate_title} {candidate_text[:3000]}"
-    vectorizer = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", max_features=25000)
-    try:
-        matrix = vectorizer.fit_transform(documents)
-    except ValueError as exc:
-        if "empty vocabulary" not in str(exc):
-            raise
-        scores = np.zeros(len(papers))
-    else:
-        scores = (vectorizer.transform([query]) @ matrix.T).toarray().ravel()
-
     tiers = {str(paper.get("tier") or "").lower() for paper in papers}
     mixed_tiers = balanced_tiers and "poster" in tiers and bool(tiers & _FEATURED_TIERS)
     cap = max(3, int(round(0.30 * top_k))) if mixed_tiers else top_k
@@ -186,10 +572,42 @@ def search_preset_peers(
     candidate_tokens = title_tokens(candidate_title)
 
     ranked_pool: list[tuple[dict, float]] = []
+    seen_ids: set[str] = set()
+    if rerank_model:
+        try:
+            semantic_ranked = _semantic_rerank_papers(
+                papers,
+                candidate_text,
+                candidate_title,
+                venue=preset["venue"],
+                ref_year=int(preset["year"]),
+                top_k=max(top_k, 25),
+                rerank_model=rerank_model,
+                allowed_tiers=allowed_tiers,
+            )
+        except Exception as exc:
+            print(
+                f"[p-accept] 4D semantic retrieval failed ({type(exc).__name__}: {exc}); falling back to lexical retrieval.",
+                file=sys.stderr,
+            )
+            semantic_ranked = None
+        if semantic_ranked:
+            for paper in semantic_ranked:
+                pid = str(paper.get("id") or paper.get("title") or "")
+                if pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                ranked_pool.append((paper, float(paper.get("similarity", 0.0))))
+
+    scores = _hybrid_lexical_scores(papers, candidate_text, candidate_title)
     for i in np.argsort(-scores, kind="stable"):
         paper = papers[i]
+        pid = str(paper.get("id") or paper.get("title") or "")
+        if pid in seen_ids:
+            continue
         if candidate_tokens and title_jaccard(candidate_tokens, title_tokens(paper.get("title") or "")) >= 0.80:
             continue
+        seen_ids.add(pid)
         ranked_pool.append((paper, float(scores[i])))
 
     selected_idx: set[int] = set()
@@ -482,8 +900,9 @@ def download_preset_peers(
     cache_dir: Path | None = None,
     max_attempts: int = 40,
     timeout: int = 25,
+    preserve_rank_order: bool | None = None,
 ) -> dict:
-    """Collect up to k unique full-length peers, preferring confirmed sources."""
+    """Collect up to k unique full-length peers, preferring confirmed sources (or preserving semantic rank order)."""
     if cache_dir is None:
         cache_dir = Path.home() / ".cache" / "p-accept" / "peers" / f"{preset_entry['slug']}_{preset_entry['year']}"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -496,7 +915,9 @@ def download_preset_peers(
     confirmed_paths = set()
     seen_preprints = set()
     preprint_paths = set()
-    ranked = sorted(matches, key=lambda paper: paper.get("similarity", 0), reverse=True)
+    if preserve_rank_order is None:
+        preserve_rank_order = any(paper.get("rerank_score") is not None for paper in matches)
+    ranked = list(matches) if preserve_rank_order else sorted(matches, key=lambda paper: paper.get("similarity", 0), reverse=True)
     has_non_featured = any(str(p.get("tier") or "").lower() not in _FEATURED_TIERS for p in ranked)
     if has_non_featured and k >= 5:
         min_feat = max(1, min(2, int(round(0.20 * k))))
@@ -521,6 +942,18 @@ def download_preset_peers(
         }
         if paper.get("award_name"):
             metadata["award_name"] = paper.get("award_name")
+        if paper.get("rerank_score") is not None:
+            metadata["rerank_score"] = paper.get("rerank_score")
+        if paper.get("rerank_reason"):
+            metadata["rerank_reason"] = paper.get("rerank_reason")
+        if paper.get("relevance_4d"):
+            metadata["relevance_4d"] = paper.get("relevance_4d")
+        if paper.get("relevance_4d_score") is not None:
+            metadata["relevance_4d_score"] = paper.get("relevance_4d_score")
+        if paper.get("contribution_type"):
+            metadata["contribution_type"] = paper.get("contribution_type")
+        if paper.get("candidate_contribution_type"):
+            metadata["candidate_contribution_type"] = paper.get("candidate_contribution_type")
         cached = provenance.get(dest.name, {})
         data = None
         pages = 0

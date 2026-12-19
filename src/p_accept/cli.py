@@ -291,6 +291,27 @@ def cmd_presets(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_retrieval_model(args: argparse.Namespace) -> str | None:
+    """Resolve 4D semantic retrieval reranker model from CLI args ('auto', explicit spec, or 'none')."""
+    raw = str(getattr(args, "retrieval_model", "auto") or "auto").strip()
+    if raw.lower() in {"none", "off", "false", "lexical", "tfidf"}:
+        return None
+    if raw.lower() != "auto":
+        return raw
+    eval_model = str(getattr(args, "model", "") or "").strip()
+    if not eval_model or eval_model.lower() == "auto":
+        try:
+            eval_model, _ = resolve_evaluator_spec("auto")
+        except Exception:
+            return None
+    lower = eval_model.lower()
+    if lower.startswith(("mock:", "host", "subagent", "antigravity:", "workflow-cache:")):
+        return None
+    if lower.startswith(("codex:", "codex-cli:")):
+        return "codex:gpt-6.2-sol"
+    return eval_model
+
+
 def cmd_search_peers(args: argparse.Namespace) -> int:
     path = Path(args.candidate)
     candidate = _load_candidate(path)
@@ -301,6 +322,7 @@ def cmd_search_peers(args: argparse.Namespace) -> int:
         query_text = abstract or candidate.raw_text
     elif path.suffix.lower() in {".txt", ".md"}:
         title = _first_line_title(candidate.raw_text)
+    rerank_model = _resolve_retrieval_model(args)
     if getattr(args, "oral_only", False):
         preset, matches, _ = search_oral_peers(
             candidate,
@@ -310,15 +332,19 @@ def cmd_search_peers(args: argparse.Namespace) -> int:
             top_k=args.top,
             allow_spotlight_fallback=False,
             min_required=1,
+            rerank_model=rerank_model,
         )
     else:
         preset, matches = search_preset_peers(
             query_text, args.venue, target_year=args.year, ref_year=args.ref_year,
-            top_k=args.top, candidate_title=title,
+            top_k=args.top, candidate_title=title, rerank_model=rerank_model,
         )
     paths = []
     if preset is not None and matches and args.download_dir is not None:
-        result = download_preset_peers(preset, matches, k=args.k, cache_dir=args.download_dir)
+        result = download_preset_peers(
+            preset, matches, k=args.k, cache_dir=args.download_dir,
+            preserve_rank_order=True if rerank_model else None,
+        )
         paths = result["pdf_paths"]
     page_limit = getattr(args, "main_page_limit", None) or lookup_venue_page_limit(args.venue, year=args.year)
     if page_limit is not None and args.download_dir is not None:
@@ -907,6 +933,7 @@ def _run_stage2_oral_cohort(
         f"(targeting up to {award_quota} Best/Award + {max(0, oral_k - award_quota)} Oral/Spotlight)..."
     )
     try:
+        rerank_model = _resolve_retrieval_model(args)
         pool, cohort_tier = oral_references(
             cand,
             stage1_refs,
@@ -917,6 +944,7 @@ def _run_stage2_oral_cohort(
             k=oral_k,
             award_quota=award_quota,
             allow_spotlight_fallback=True,
+            rerank_model=rerank_model,
         )
         if len(pool.valid_refs) < oral_k or pool.low_relevance:
             print(
@@ -1415,6 +1443,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             f"[0/4] Auto-fetching {required_k} same-field prior-year accepted {args.venue} ({prior_yr}) papers "
             f"(subfield: {eff_topic or 'venue-wide'}) via presets, OpenAlex, or arXiv into {refs_dir}..."
         )
+        rerank_model = _resolve_retrieval_model(args) if ref_selection == "topic_matched" else None
         fetch_venue_references(
             venue=args.venue,
             year=prior_yr,
@@ -1424,6 +1453,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             candidate_text=(cand.abstract or cand.raw_text) if ref_selection == "topic_matched" else "",
             candidate_title=cand.title,
             seed=args.seed,
+            rerank_model=rerank_model,
         )
         if pinned_limit is not None:
             _pin_venue_page_limit(refs_dir, args.venue, args.year, pinned_limit)
@@ -2160,6 +2190,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--download-dir", type=Path, help="Download verified PDFs into this directory")
     p_search.add_argument("--k", type=int, default=10, help="Maximum number of PDFs to download")
     p_search.add_argument("--oral-only", action="store_true", help="Restrict matches to tagged Oral / Award papers")
+    p_search.add_argument("--retrieval-model", default="auto", help="4D semantic peer reranker model ('auto', explicit model spec, or 'none' for lexical-only)")
     p_search.add_argument("--main-page-limit", type=int, default=None, help="Optional target-year main-body page limit tag to pin into --download-dir")
     p_search.add_argument("--json", action="store_true", help="Print JSON")
     p_search.set_defaults(func=cmd_search_peers)
@@ -2231,6 +2262,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--codex-reasoning-effort",
         choices=CODEX_REASONING_EFFORTS,
         help="Reasoning effort for Codex CLI evaluations (default: medium, ignores user config)",
+    )
+    p_eval.add_argument(
+        "--retrieval-model",
+        default="auto",
+        help="4D semantic peer reranker model ('auto' -> companion model when offline CLI/API active, explicit model spec, or 'none' for lexical-only)",
     )
     p_eval.add_argument(
         "--subagent-dir",

@@ -85,6 +85,10 @@ class ReferencePeerAudit:
     source_url: str | None = None
     tier: str | None = None
     award_name: str | None = None
+    contribution_type: str | None = None
+    relevance_4d: dict[str, float] | None = None
+    relevance_4d_score: float | None = None
+    rerank_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -275,6 +279,12 @@ def audit_reference_pool(
         tier_val = str(raw_tier).strip().lower() if isinstance(raw_tier, str) and raw_tier.strip() else None
         raw_award = source.get("award_name") or r.metadata.get("award_name")
         award_val = str(raw_award).strip() if isinstance(raw_award, str) and raw_award.strip() else None
+        rel4d = source.get("relevance_4d") if isinstance(source.get("relevance_4d"), dict) else None
+        rel4d_score = source.get("relevance_4d_score")
+        try:
+            rel4d_score_f = round(float(rel4d_score), 4) if rel4d_score is not None else None
+        except (TypeError, ValueError):
+            rel4d_score_f = None
         peer_audits.append(
             ReferencePeerAudit(
                 paper_id=r.paper_id,
@@ -287,6 +297,10 @@ def audit_reference_pool(
                 source_url=source["source_url"] if isinstance(source.get("source_url"), str) else None,
                 tier=tier_val,
                 award_name=award_val,
+                contribution_type=str(source["contribution_type"]) if source.get("contribution_type") else None,
+                relevance_4d=rel4d,
+                relevance_4d_score=rel4d_score_f,
+                rerank_reason=str(source["rerank_reason"]) if source.get("rerank_reason") else None,
             )
         )
 
