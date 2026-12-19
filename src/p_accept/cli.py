@@ -38,7 +38,9 @@ from p_accept.calibration import (
     classify_positioning,
     compute_vh_contribution_features,
     load_calibrator,
+    pool_multi_year_predictions,
     predict_v41_fused_with_ci,
+    recency_drift_offset,
 )
 from p_accept.dossier import (
     TechnicalDossier,
@@ -79,11 +81,13 @@ from p_accept.oral import (
 )
 from p_accept.presets import (
     download_preset_peers,
+    is_valid_pdf,
     list_presets,
     min_pages_for_venue,
     normalize_venue_name,
     peer_source_priority,
     read_peer_provenance,
+    resolve_multi_year_presets,
     resolve_preset,
     search_preset_peers,
 )
@@ -1181,6 +1185,7 @@ def _score_stage_d(
     args: argparse.Namespace,
     prompt_ver: str = V41_PROMPT_VERSION,
     ref_year: int | None = None,
+    recency_offset_override: float | None = None,
 ) -> tuple[dict[str, Any], float]:
     """Run Stage D probability calibration (weighted PriorAdjusted default or explicit Borda)."""
     if len(per_model_results) == 1:
@@ -1222,7 +1227,9 @@ def _score_stage_d(
 
     raw_rec_off = getattr(args, "recency_offset", None)
     eff_ref_year = ref_year if ref_year is not None else getattr(args, "ref_year", None)
-    if raw_rec_off is not None:
+    if recency_offset_override is not None:
+        recency_offset = float(recency_offset_override)
+    elif raw_rec_off is not None:
         recency_offset = float(raw_rec_off)
     elif args.year is not None and eff_ref_year is not None and int(eff_ref_year) >= int(args.year):
         recency_offset = 0.0
@@ -1322,6 +1329,245 @@ def _auto_fetch_ref_year(venue: str, requested_year: int) -> int:
     if preset is not None and int(preset["year"]) < requested_year:
         return int(preset["year"])
     return requested_year
+
+
+def _mean_pool_relevance(peer_audits: list[Any], fallback_tfidf: float) -> float:
+    """Compute mean relevance in [0.2, 1.0] from 4D semantic scores (or fallback TF-IDF)."""
+    rel4d_vals = [
+        float(p.relevance_4d_score) / 5.0
+        for p in peer_audits
+        if getattr(p, "relevance_4d_score", None) is not None
+    ]
+    if rel4d_vals:
+        return round(float(np.clip(np.mean(rel4d_vals), 0.20, 1.0)), 4)
+    return round(float(np.clip(0.50 + 2.0 * float(fallback_tfidf), 0.25, 0.95)), 4)
+
+
+def _run_multi_year_cohorts(
+    *,
+    args: argparse.Namespace,
+    cand: RawPaper,
+    cand_path: Path,
+    cand_query_text: str,
+    primary_year: int,
+    primary_k: int,
+    primary_pool_audit: Any,
+    primary_rank: Any,
+    primary_pw: DirectPairwiseResult | None,
+    primary_cal_pred: dict[str, Any],
+    primary_recency_offset: float,
+    refs_dir: Path | None,
+    cal: PriorAdjustedCalibrator | MonotoneBordaCalibrator,
+    pi_v: float,
+    noise_v: float | None,
+    n_rev: float | None,
+    models_to_run: list[str],
+    primary_spec: str,
+    use_v2: bool,
+    prompt_ver: str,
+    max_chars: int,
+    use_vision: bool,
+    use_indep: bool,
+    use_pairwise: bool,
+    use_bidir: bool,
+    eff_permutations: int,
+    token_mode: str,
+    workers: int,
+    ckpt: CheckpointStore | None,
+) -> dict[str, Any] | None:
+    """Run independent v4.1 blind cohorts for earlier reference years (T-2, T-3) and pool P(Accept)."""
+    n_years = max(1, int(getattr(args, "ref_years", 1) or 1))
+    if n_years <= 1:
+        return None
+
+    target_yr = int(args.year) if args.year is not None else (primary_year + 1)
+    presets_found = resolve_multi_year_presets(
+        args.venue, target_year=target_yr, ref_year=primary_year, n_years=n_years
+    )
+    older_years = [int(p["year"]) for p in presets_found if int(p["year"]) < primary_year]
+    if not older_years:
+        return None
+
+    def _entry_from_cal(
+        *,
+        yr: int,
+        k_n: int,
+        mean_rel: float,
+        cpred: dict[str, Any],
+        rk: Any,
+        pw: DirectPairwiseResult | None,
+        rec_off: float,
+        peer_audits: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        p_main = float(cpred.get("p_accept", 0.0))
+        lo_main = float(cpred.get("ci_low", p_main))
+        hi_main = float(cpred.get("ci_high", p_main))
+        p_ss = float(cpred.get("p_single_shot", p_main))
+        lo_ss = float(cpred.get("single_shot_ci_low", lo_main))
+        hi_ss = float(cpred.get("single_shot_ci_high", hi_main))
+        row: dict[str, Any] = {
+            "ref_year": yr,
+            "k_refs": k_n,
+            "mean_relevance": mean_rel,
+            "p_accept": round(p_main, 4),
+            "ci_low": round(lo_main, 4),
+            "ci_high": round(hi_main, 4),
+            "p_single_shot": round(p_ss, 4),
+            "single_shot_ci_low": round(lo_ss, 4),
+            "single_shot_ci_high": round(hi_ss, 4),
+            "recency_logit_offset": round(float(rec_off), 4),
+            "overall_mean_rank": round(float(rk.dim_mean_ranks.get("overall", 0.0)), 2),
+            "overall_percentile": round(float(rk.dim_percentiles.get("overall", 0.5)), 4),
+            "pw_win_rate": round(float(pw.pw_win_rate), 4) if pw is not None else None,
+        }
+        if peer_audits is not None:
+            row["references"] = [p.to_dict() for p in peer_audits]
+        return row
+
+    year_entries: list[dict[str, Any]] = [
+        _entry_from_cal(
+            yr=primary_year,
+            k_n=primary_k,
+            mean_rel=_mean_pool_relevance(primary_pool_audit.peer_audits, primary_pool_audit.mean_topic_similarity),
+            cpred=primary_cal_pred,
+            rk=primary_rank,
+            pw=primary_pw,
+            rec_off=primary_recency_offset,
+        )
+    ]
+
+    ref_selection = getattr(args, "ref_selection", "topic_matched")
+    raw_multi_k = getattr(args, "multi_year_k", None)
+    multi_k = max(3, int(raw_multi_k) if raw_multi_k is not None else primary_k)
+    safe_v = "".join(ch if ch.isalnum() else "_" for ch in args.venue.strip()) or "venue"
+    base_parent = refs_dir.parent if refs_dir is not None else Path(".")
+    eff_topic = (getattr(args, "ref_topic", "") or "").strip()
+    if not eff_topic and ref_selection == "topic_matched":
+        eff_topic = extract_candidate_topic_query(cand, max_terms=5)
+    retrieval_model = _resolve_retrieval_model(args) if ref_selection == "topic_matched" else None
+    min_pages = min_pages_for_venue(args.venue)
+
+    for idx_y, yr in enumerate(older_years, start=1):
+        lag = max(1, target_yr - yr)
+        yr_dir = base_parent / f"refs_{safe_v}_{yr}"
+        print(f"\n[Multi-Year {yr} (lag={lag}y)] Preparing {multi_k} same-field {args.venue} {yr} peers...")
+        try:
+            existing = (
+                [p for p in yr_dir.glob("*.pdf") if is_valid_pdf(p.read_bytes(), min_pages)]
+                if yr_dir.exists()
+                else []
+            )
+            if len(existing) < multi_k:
+                fetch_venue_references(
+                    venue=args.venue,
+                    year=yr,
+                    out_dir=yr_dir,
+                    count=multi_k,
+                    topic=eff_topic,
+                    candidate_text=(cand.abstract or cand.raw_text) if ref_selection == "topic_matched" else "",
+                    candidate_title=cand.title,
+                    seed=args.seed + 100 * idx_y,
+                    rerank_model=retrieval_model,
+                )
+            yr_prov = read_peer_provenance(yr_dir)
+            raw_yr = load_local_pdf_dir(
+                yr_dir,
+                venue=args.venue,
+                limit=multi_k + 5,
+                candidate_text=cand_query_text if ref_selection == "topic_matched" else "",
+                strategy=ref_selection,
+                seed=args.seed + 100 * idx_y,
+                prefer_verified=True,
+            )
+            yr_audit = audit_reference_pool(
+                cand,
+                raw_yr,
+                required_k=min(multi_k, STANDARD_MIN_K),
+                ref_selection=ref_selection,
+                min_pages=min_pages,
+                peer_provenance=yr_prov,
+            )
+            if len(yr_audit.valid_refs) < 3:
+                print(
+                    f"[Multi-Year {yr}] Only {len(yr_audit.valid_refs)} valid peer(s); skipping {yr}.",
+                    file=sys.stderr,
+                )
+                continue
+            yr_refs = yr_audit.valid_refs[:multi_k]
+            yr_peer_audits = yr_audit.peer_audits[:multi_k]
+
+            _, yr_rank, yr_per_model, yr_pw = _run_blind_cohort_pipeline(
+                cand=cand,
+                cand_path=cand_path,
+                refs=yr_refs,
+                venue=f"{args.venue} {yr}",
+                models_to_run=models_to_run,
+                primary_model=primary_spec,
+                use_v2=use_v2,
+                prompt_ver=prompt_ver,
+                max_chars=max_chars,
+                use_vision=use_vision,
+                use_indep=use_indep,
+                use_pairwise=use_pairwise,
+                use_bidir=use_bidir,
+                permutations=eff_permutations,
+                seed=int(args.seed) + 2000 * idx_y,
+                workers=workers,
+                ckpt=ckpt,
+                stage_prefix=f"[{args.venue} {yr}] ",
+                strict_pairwise=False,
+                codex_reasoning_effort=getattr(args, "codex_reasoning_effort", None),
+                token_mode=token_mode,
+            )
+            yr_rec_off = recency_drift_offset(lag)
+            yr_cal_pred, yr_eff_rec = _score_stage_d(
+                cal,
+                primary_rank=yr_rank,
+                per_model_results=yr_per_model,
+                pairwise_res=yr_pw,
+                pi_v=pi_v,
+                noise_v=noise_v,
+                n_rev=n_rev,
+                n_refs=len(yr_refs),
+                args=args,
+                prompt_ver=prompt_ver,
+                ref_year=yr,
+                recency_offset_override=yr_rec_off,
+            )
+            year_entries.append(
+                _entry_from_cal(
+                    yr=yr,
+                    k_n=len(yr_refs),
+                    mean_rel=_mean_pool_relevance(yr_peer_audits, yr_audit.mean_topic_similarity),
+                    cpred=yr_cal_pred,
+                    rk=yr_rank,
+                    pw=yr_pw,
+                    rec_off=yr_eff_rec,
+                    peer_audits=yr_peer_audits,
+                )
+            )
+        except SubagentTasksPending:
+            raise
+        except Exception as exc:
+            print(
+                f"[Multi-Year {yr}] Failed ({type(exc).__name__}: {exc}); continuing with available years.",
+                file=sys.stderr,
+            )
+
+    if len(year_entries) < 2:
+        return None
+
+    eff_v = getattr(cal, "train_noise_ratio", None) if noise_v is None else float(noise_v)
+    eff_m = getattr(cal, "train_n_reviewers", None) if n_rev is None else float(n_rev)
+    ai_var = float(getattr(cal, "ai_noise_var", 0.80))
+    return pool_multi_year_predictions(
+        year_entries,
+        target_year=target_yr,
+        venue_accept_rate=pi_v,
+        venue_noise_ratio=eff_v,
+        venue_n_reviewers=eff_m,
+        ai_noise_var=ai_var,
+    )
 
 
 def cmd_evaluate(args: argparse.Namespace) -> int:
@@ -1737,6 +1983,42 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             cal_pred["positioning"], oral_comparison
         )
 
+    cand_query_text = f"{cand.title}\n{cand.abstract or cand.raw_text[:4000]}".strip()
+    try:
+        multi_year_comparison = _run_multi_year_cohorts(
+            args=args,
+            cand=cand,
+            cand_path=cand_path,
+            cand_query_text=cand_query_text,
+            primary_year=prior_yr,
+            primary_k=len(refs),
+            primary_pool_audit=pool_audit,
+            primary_rank=primary_rank,
+            primary_pw=pairwise_res,
+            primary_cal_pred=cal_pred,
+            primary_recency_offset=recency_offset,
+            refs_dir=refs_dir,
+            cal=cal,
+            pi_v=pi_v,
+            noise_v=noise_v,
+            n_rev=n_rev,
+            models_to_run=models_to_run,
+            primary_spec=primary_spec,
+            use_v2=use_v2,
+            prompt_ver=prompt_ver,
+            max_chars=max_chars,
+            use_vision=use_vision,
+            use_indep=use_indep,
+            use_pairwise=use_pairwise,
+            use_bidir=use_bidir,
+            eff_permutations=eff_permutations,
+            token_mode=token_mode,
+            workers=workers,
+            ckpt=ckpt,
+        )
+    except SubagentTasksPending as pending:
+        return _handle_pending_subagent(pending)
+
     display_title = cand.title.strip() if (cand.title and cand.title.strip()) else cand_path.name
     report_dossier = copy.deepcopy(primary_dossier.dossier)
     if prompt_ver == V41_PROMPT_VERSION:
@@ -1757,6 +2039,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         venue_noise_info=(noise_v, n_rev),
         protocol_audit=protocol_receipt,
         oral_comparison=oral_comparison,
+        multi_year_comparison=multi_year_comparison,
     )
     payload: dict[str, Any] = {
         "candidate": str(cand_path),
@@ -1777,6 +2060,8 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         "dossier": report_dossier,
         "oral_comparison": oral_comparison,
     }
+    if multi_year_comparison is not None:
+        payload["multi_year_comparison"] = multi_year_comparison
     if pairwise_res is not None:
         payload["pairwise"] = pairwise_res.to_dict()
     if len(per_model_results) > 1:
@@ -2224,6 +2509,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--oral-awards", type=int, default=AWARD_QUOTA, help=f"Target number of official Best/Award ceiling peers in Stage 2 basket (default: {AWARD_QUOTA})")
     p_eval.add_argument("--no-oral", action="store_true", help="Skip Stage 2 top-tier Oral/Award cohort standing even when Stage 1 reaches Accept or Strong Accept")
     p_eval.add_argument("--ref-year", type=int, default=None, help="Prior year for auto-fetched references (default: year - 1)")
+    p_eval.add_argument("--ref-years", type=int, default=1, help="Number of prior conference years to compare via independent v4.1 cohorts (default: 1; >1 runs T-1..T-N stability pool)")
+    p_eval.add_argument("--multi-year-k", type=int, default=None, help="Number of peers per additional earlier year when --ref-years > 1 (default: same as Stage 1 K)")
     p_eval.add_argument("--ref-topic", default="", help="Optional topic keyword override (auto-extracted from draft by default)")
     p_eval.add_argument("--ref-selection", choices=["topic_matched", "random"], default="topic_matched", help="Peer selection strategy: topic_matched (same subfield, default) or random (venue-wide)")
     p_eval.add_argument("--venue", required=True, help="Target venue name (e.g., ICLR, NeurIPS, ICML, CVPR, ISCA, or any custom venue)")

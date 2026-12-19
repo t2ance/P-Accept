@@ -2003,3 +2003,137 @@ def load_calibrator(path: str | Path) -> PriorAdjustedCalibrator | MonotoneBorda
     if isinstance(raw, dict) and "b" in raw and "s" in raw and "denom" in raw:
         return MonotoneBordaCalibrator.load(path)
     return PriorAdjustedCalibrator.load(path)
+
+
+DEFAULT_MULTI_YEAR_DRIFT_BETA = 0.68
+DEFAULT_MULTI_YEAR_DECAY_LAMBDA = 0.60
+DEFAULT_MULTI_YEAR_DRIFT_VAR_C = 0.15
+
+
+def recency_drift_offset(
+    year_lag: int,
+    *,
+    base_lag1_offset: float = DEFAULT_FORWARD_YEAR_RECENCY_OFFSET,
+    drift_beta: float = DEFAULT_MULTI_YEAR_DRIFT_BETA,
+) -> float:
+    """Sub-linear recency-drift logit offset delta(lag) = delta_1 * lag^beta for multi-year cohorts."""
+    lag = int(year_lag)
+    if lag <= 0:
+        return 0.0
+    return round(float(base_lag1_offset) * (float(lag) ** float(drift_beta)), 4)
+
+
+def pool_multi_year_predictions(
+    year_entries: list[dict[str, Any]],
+    *,
+    target_year: int | None,
+    venue_accept_rate: float,
+    venue_noise_ratio: float | None = None,
+    venue_n_reviewers: float | None = None,
+    ai_noise_var: float = 0.80,
+    decay_lambda: float = DEFAULT_MULTI_YEAR_DECAY_LAMBDA,
+    drift_var_c: float = DEFAULT_MULTI_YEAR_DRIFT_VAR_C,
+    drift_beta: float = DEFAULT_MULTI_YEAR_DRIFT_BETA,
+) -> dict[str, Any]:
+    """Pool year-stratified v4.1 P(Accept) estimates using heuristic decay x precision x relevance weights.
+
+    Each entry in `year_entries` contains:
+      - ref_year: int
+      - k_refs: int
+      - mean_relevance: float (normalized in [0.2, 1.0]; e.g., mean 4D score / 5.0)
+      - p_accept: float (Oracle Consensus Merit probability for that year's cohort)
+      - p_single_shot: float (Single-shot probability for that year's cohort)
+      - single_shot_ci_low, single_shot_ci_high: float
+      - recency_logit_offset: float
+      - overall_mean_rank, overall_percentile, pw_win_rate (optional diagnostics)
+    """
+    if not year_entries:
+        return {"status": "empty", "years": []}
+
+    pi_v = float(np.clip(venue_accept_rate, 1e-4, 1.0 - 1e-4))
+    max_yr = max(int(e["ref_year"]) for e in year_entries)
+    eff_target = int(target_year) if target_year is not None else (max_yr + 1)
+
+    unnorm_weights: list[float] = []
+    logits_ss: list[float] = []
+    vars_ss: list[float] = []
+    p_oracles: list[float] = []
+    rows: list[dict[str, Any]] = []
+
+    for entry in sorted(year_entries, key=lambda e: -int(e["ref_year"])):
+        yr = int(entry["ref_year"])
+        lag = max(1, eff_target - yr)
+        k_n = max(1, int(entry.get("k_refs") or 1))
+        rel = float(np.clip(float(entry.get("mean_relevance", 0.75)), 0.20, 1.0))
+
+        u_w = float(np.exp(-decay_lambda * (lag - 1))) * (k_n / (1.0 + drift_var_c * ((lag - 1) ** 2))) * rel
+        p_ss = float(np.clip(float(entry["p_single_shot"]), 1e-5, 1.0 - 1e-5))
+        l_ss = float(logit(p_ss))
+        lo_ss = float(np.clip(float(entry.get("single_shot_ci_low", p_ss)), 1e-5, 1.0 - 1e-5))
+        hi_ss = float(np.clip(float(entry.get("single_shot_ci_high", p_ss)), 1e-5, 1.0 - 1e-5))
+        # 90% CI half-width in logit space -> std = width / (2 * 1.64485)
+        std_l = max(0.08, abs(float(logit(hi_ss)) - float(logit(lo_ss))) / (2.0 * 1.64485))
+
+        unnorm_weights.append(u_w)
+        logits_ss.append(l_ss)
+        vars_ss.append(std_l ** 2)
+        p_oracles.append(float(entry["p_accept"]))
+        rows.append(
+            {
+                **entry,
+                "ref_year": yr,
+                "year_lag": lag,
+                "mean_relevance": round(rel, 4),
+                "unnormalized_weight": round(u_w, 4),
+            }
+        )
+
+    w_arr = np.asarray(unnorm_weights, dtype=float)
+    w_arr = w_arr / max(float(np.sum(w_arr)), 1e-12)
+    l_arr = np.asarray(logits_ss, dtype=float)
+    v_arr = np.asarray(vars_ss, dtype=float)
+
+    pooled_logit = float(np.sum(w_arr * l_arr))
+    within_var = float(np.sum((w_arr ** 2) * v_arr))
+    between_var = float(np.sum(w_arr * ((l_arr - pooled_logit) ** 2))) if len(rows) > 1 else 0.0
+    pooled_std = float(np.sqrt(max(1e-6, within_var + between_var)))
+
+    pooled_ss = float(expit(pooled_logit))
+    pooled_ss_lo = float(expit(pooled_logit - 1.64485 * pooled_std))
+    pooled_ss_hi = float(expit(pooled_logit + 1.64485 * pooled_std))
+
+    pooled_orac = oracle_merit_probability(
+        pooled_ss, pi_v, venue_noise_ratio=venue_noise_ratio, venue_n_reviewers=venue_n_reviewers, ai_noise_var=ai_noise_var
+    )
+    pooled_orac_lo = oracle_merit_probability(
+        pooled_ss_lo, pi_v, venue_noise_ratio=venue_noise_ratio, venue_n_reviewers=venue_n_reviewers, ai_noise_var=ai_noise_var
+    )
+    pooled_orac_hi = oracle_merit_probability(
+        pooled_ss_hi, pi_v, venue_noise_ratio=venue_noise_ratio, venue_n_reviewers=venue_n_reviewers, ai_noise_var=ai_noise_var
+    )
+
+    for row, w_val in zip(rows, w_arr):
+        row["weight"] = round(float(w_val), 4)
+
+    p_orac_arr = np.asarray(p_oracles, dtype=float)
+    return {
+        "status": "pooled",
+        "target_year": eff_target,
+        "n_years": len(rows),
+        "drift_beta": drift_beta,
+        "decay_lambda": decay_lambda,
+        "drift_var_c": drift_var_c,
+        "heuristic_prior_note": (
+            f"Multi-year pooling weights and drift extrapolation use heuristic priors "
+            f"(beta={drift_beta}, lambda={decay_lambda}, c={drift_var_c}); treat as a cross-year stability check alongside the primary single-year v4.1 estimate."
+        ),
+        "pooled_p_accept": round(pooled_orac, 4),
+        "pooled_ci_low": round(pooled_orac_lo, 4),
+        "pooled_ci_high": round(pooled_orac_hi, 4),
+        "pooled_p_single_shot": round(pooled_ss, 4),
+        "pooled_single_shot_ci_low": round(pooled_ss_lo, 4),
+        "pooled_single_shot_ci_high": round(pooled_ss_hi, 4),
+        "year_sensitivity_std": round(float(np.std(p_orac_arr)), 4) if len(p_orac_arr) > 1 else 0.0,
+        "year_sensitivity_range": round(float(np.max(p_orac_arr) - np.min(p_orac_arr)), 4) if len(p_orac_arr) > 1 else 0.0,
+        "years": rows,
+    }

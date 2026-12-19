@@ -143,6 +143,33 @@ def resolve_preset(
     return entries[-1]
 
 
+def resolve_multi_year_presets(
+    venue: str,
+    target_year: int | None = None,
+    ref_year: int | None = None,
+    *,
+    n_years: int = 1,
+) -> list[dict]:
+    """Return up to n_years newest eligible reference presets (ordered newest first: T-1, T-2, T-3)."""
+    n_req = max(1, int(n_years))
+    name = normalize_venue_name(venue).casefold()
+    entries = sorted(
+        (entry for entry in list_presets() if normalize_venue_name(entry["venue"]).casefold() == name),
+        key=lambda entry: int(entry["year"]),
+    )
+    if not entries:
+        return []
+    if ref_year is not None:
+        eligible = [e for e in entries if int(e["year"]) <= int(ref_year)]
+    elif target_year is not None:
+        eligible = [e for e in entries if int(e["year"]) < int(target_year)]
+    else:
+        eligible = list(entries)
+    if not eligible:
+        eligible = [entries[0]]
+    return list(reversed(eligible))[:n_req]
+
+
 def load_preset_papers(preset_entry: dict) -> list[dict]:
     """Decompress a catalog's paper records."""
     with gzip.open(_presets_dir() / preset_entry["filename"], "rt", encoding="utf-8") as papers:

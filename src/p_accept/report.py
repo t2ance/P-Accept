@@ -148,6 +148,7 @@ def format_report_markdown(
     venue_noise_info: tuple[float | None, float | None] = (None, None),
     protocol_audit: dict[str, Any] | None = None,
     oral_comparison: dict[str, Any] | None = None,
+    multi_year_comparison: dict[str, Any] | None = None,
 ) -> str:
     """Render an easy-to-scan Markdown report with positioning badge, gauge, and actionable feedback."""
     pi_v = float(cal_pred["venue_accept_rate"])
@@ -644,6 +645,41 @@ def format_report_markdown(
         lines.append("### Blind Comparative Standing Notes")
         for idx, rat in enumerate(rank_res.candidate_rationales, start=1):
             lines.append(f"{idx}. {rat}")
+
+    if multi_year_comparison and multi_year_comparison.get("status") == "pooled":
+        my_years = multi_year_comparison.get("years") or []
+        p_my = float(multi_year_comparison.get("pooled_p_accept", 0.0)) * 100.0
+        lo_my = float(multi_year_comparison.get("pooled_ci_low", 0.0)) * 100.0
+        hi_my = float(multi_year_comparison.get("pooled_ci_high", 0.0)) * 100.0
+        ss_my = float(multi_year_comparison.get("pooled_p_single_shot", 0.0)) * 100.0
+        sens_std = float(multi_year_comparison.get("year_sensitivity_std", 0.0)) * 100.0
+        beta_v = float(multi_year_comparison.get("drift_beta", 0.68))
+        lam_v = float(multi_year_comparison.get("decay_lambda", 0.60))
+        c_v = float(multi_year_comparison.get("drift_var_c", 0.15))
+        lines.extend(
+            [
+                "",
+                "---",
+                "",
+                f"## Multi-Year Stratified Comparison ({len(my_years)} Prior Years)",
+                "",
+                f"- **Pooled Multi-Year $P(\\text{{Accept}})$:** **{p_my:.1f}%** (90% CI `[{lo_my:.1f}%, {hi_my:.1f}%]`, "
+                f"Pooled Single-Shot `{ss_my:.1f}%`) · **Year Sensitivity ($\\sigma_y$):** `{sens_std:.1f}` pp",
+                f"- *Heuristic Prior Note:* Each year runs the unmodified `v4.1` blind protocol independently; cross-year pooling weights and drift extrapolation use heuristic priors ($\\beta={beta_v:.2f}$, $\\lambda={lam_v:.2f}$, $c={c_v:.2f}$) as a cross-year stability check alongside the primary single-year estimate.",
+                "",
+                "| Ref Year | Lag | Drift Adj | Pool Weight | Mean Rank | Pairwise Win | Year $P(\\text{Accept})$ | Year $P_{\\text{1-shot}}$ |",
+                "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for yr_row in my_years:
+            pw_w = yr_row.get("pw_win_rate")
+            pw_s = f"`{float(pw_w)*100:.0f}%`" if pw_w is not None else "—"
+            lines.append(
+                f"| {yr_row['ref_year']} (K={yr_row['k_refs']}) | {yr_row['year_lag']}y | "
+                f"`{float(yr_row.get('recency_logit_offset', 0.0)):+.2f}` | `{float(yr_row.get('weight', 0.0))*100:.1f}%` | "
+                f"#{float(yr_row.get('overall_mean_rank', 0.0)):.1f} | {pw_s} | "
+                f"**{float(yr_row.get('p_accept', 0.0))*100:.1f}%** | {float(yr_row.get('p_single_shot', 0.0))*100:.1f}% |"
+            )
 
     if protocol_audit and protocol_audit.get("references"):
         ref_ranks_map = getattr(rank_res, "ref_mean_ranks_overall", None) or {}

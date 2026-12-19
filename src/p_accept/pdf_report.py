@@ -203,6 +203,7 @@ def _extract_normalized_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         "dossier": dos,
         "audit": audit,
         "oral": payload.get("oral_comparison") or {},
+        "multi_year": payload.get("multi_year_comparison") or {},
         "sanity": (audit or {}).get("sanity_check") or payload.get("sanity_check") or {},
         "recency_offset": float(cal.get("recency_logit_offset") or 0.0),
         "support_warnings": list(cal.get("support_warnings") or []),
@@ -1237,11 +1238,64 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
         zh=is_zh,
         section=next_sec,
     )
+    if stage2_detail_html:
+        next_sec += 1
+
+    # Multi-Year Stratified Comparison section (when --ref-years > 1)
+    multi_year_html = ""
+    my_data = vm.get("multi_year") or {}
+    if my_data.get("status") == "pooled" and my_data.get("years"):
+        my_years = my_data["years"]
+        p_my = float(my_data.get("pooled_p_accept", 0.0)) * 100.0
+        lo_my = float(my_data.get("pooled_ci_low", 0.0)) * 100.0
+        hi_my = float(my_data.get("pooled_ci_high", 0.0)) * 100.0
+        ss_my = float(my_data.get("pooled_p_single_shot", 0.0)) * 100.0
+        sens_pp = float(my_data.get("year_sensitivity_std", 0.0)) * 100.0
+        beta_v = float(my_data.get("drift_beta", 0.68))
+        lam_v = float(my_data.get("decay_lambda", 0.60))
+        c_v = float(my_data.get("drift_var_c", 0.15))
+        my_cols = (
+            ("参考年份", "跨年校正", "权重", "盲审排名", "两两胜率", "录用概率")
+            if is_zh
+            else ("Ref Year", "Drift Adj", "Weight", "Rank", "Pairwise", "P(Accept)")
+        )
+        my_hdr = "".join(f"<th>{c}</th>" for c in my_cols)
+        my_rows = []
+        for yr_r in my_years:
+            pw_w = yr_r.get("pw_win_rate")
+            pw_txt = f"{float(pw_w)*100:.0f}%" if pw_w is not None else "—"
+            my_rows.append(
+                f'<tr><td>{yr_r["ref_year"]} (K={yr_r["k_refs"]})</td>'
+                f'<td class="mono-cell">{float(yr_r.get("recency_logit_offset", 0.0)):+.2f}</td>'
+                f'<td class="mono-cell">{float(yr_r.get("weight", 0.0))*100:.0f}%</td>'
+                f'<td class="mono-cell">#{float(yr_r.get("overall_mean_rank", 0.0)):.1f}</td>'
+                f'<td class="mono-cell">{html.escape(pw_txt)}</td>'
+                f'<td class="mono-cell">{float(yr_r.get("p_accept", 0.0))*100:.1f}%</td></tr>'
+            )
+        my_summary = (
+            f"跨 {len(my_years)} 届独立 v4.1 队列加权合并录用概率 <strong>{p_my:.1f}%</strong>（90% CI {lo_my:.1f}%–{hi_my:.1f}%，单次抽签 {ss_my:.1f}%），跨年敏感度 σ = {sens_pp:.1f} pp。权重与漂移采用经验先验（β={beta_v:.2f}, λ={lam_v:.2f}, c={c_v:.2f}），仅作跨年稳定性对照。"
+            if is_zh
+            else f"Pooled {len(my_years)}-year independent v4.1 P(Accept) <strong>{p_my:.1f}%</strong> (90% CI {lo_my:.1f}%–{hi_my:.1f}%, single-shot {ss_my:.1f}%), year sensitivity σ = {sens_pp:.1f} pp. Pooling weights/drift use heuristic priors (β={beta_v:.2f}, λ={lam_v:.2f}, c={c_v:.2f}) as a stability check."
+        )
+        multi_year_html = f"""
+        <section class="ed-row ed-row-keep">
+          <div class="ed-left">
+            <div class="ed-num">{next_sec:02d}</div>
+            <div class="ed-title">{"跨年分层对照" if is_zh else "Multi-Year Pool"}</div>
+            <div class="ed-sub">{f"近 {len(my_years)} 届独立 v4.1 队列<br/>按经验衰减与相关度加权" if is_zh else f"{len(my_years)} independent v4.1 cohorts<br/>Heuristic decay &amp; relevance weights"}</div>
+          </div>
+          <div class="ed-right">
+            <p class="committee-body" style="margin-bottom:7px;">{my_summary}</p>
+            <table class="oral-table"><thead><tr>{my_hdr}</tr></thead><tbody>{"".join(my_rows)}</tbody></table>
+          </div>
+        </section>
+        """
+        next_sec += 1
 
     # Quiet Reference Pool section (when present in audit)
     ref_section_html = ""
     if audit and audit.get("references"):
-        sec_num = f"{next_sec + (1 if stage2_detail_html else 0):02d}"
+        sec_num = f"{next_sec:02d}"
         sources = format_peer_provenance(audit.get("provenance_counts") or {}, lang=lang_code)
         align_sub = ""
         if sanity_align.get("available"):
@@ -2028,6 +2082,7 @@ def build_report_html(payload: dict[str, Any], *, lang: str = "en") -> str:
 
   {pw_section_html}
   {stage2_detail_html}
+  {multi_year_html}
   {ref_section_html}
 
   <footer class="fb-note">

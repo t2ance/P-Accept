@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from p_accept import cli, presets, protocol, ranking, report
+from p_accept import calibration, cli, pdf_report, presets, protocol, ranking, report
 
 
 class _StubResp:
@@ -168,3 +168,119 @@ def test_resolve_retrieval_model_modes() -> None:
     assert cli._resolve_retrieval_model(SimpleNamespace(retrieval_model="auto", model="codex:gpt-6.3-astra")) == "codex:gpt-6.2-sol"
     assert cli._resolve_retrieval_model(SimpleNamespace(retrieval_model="auto", model="mock:deterministic")) is None
     assert cli._resolve_retrieval_model(SimpleNamespace(retrieval_model="auto", model="host:auto")) is None
+
+
+def test_multi_year_preset_resolution_and_recency_drift() -> None:
+    iclr_3 = presets.resolve_multi_year_presets("ICLR", target_year=2027, n_years=3)
+    assert [int(p["year"]) for p in iclr_3] == [2026, 2025, 2024]
+    nips_3 = presets.resolve_multi_year_presets("NeurIPS", target_year=2026, n_years=3)
+    assert [int(p["year"]) for p in nips_3] == [2025, 2024, 2023]
+    assert calibration.recency_drift_offset(0) == 0.0
+    assert calibration.recency_drift_offset(1) == -0.45
+    assert calibration.recency_drift_offset(2) < -0.45
+    assert calibration.recency_drift_offset(3) < calibration.recency_drift_offset(2)
+
+
+def test_multi_year_pooling_and_markdown_pdf_rendering() -> None:
+    entries = [
+        {
+            "ref_year": 2026,
+            "k_refs": 10,
+            "mean_relevance": 0.90,
+            "p_accept": 0.62,
+            "ci_low": 0.48,
+            "ci_high": 0.74,
+            "p_single_shot": 0.50,
+            "single_shot_ci_low": 0.40,
+            "single_shot_ci_high": 0.60,
+            "recency_logit_offset": -0.45,
+            "overall_mean_rank": 3.0,
+            "overall_percentile": 0.80,
+            "pw_win_rate": 0.67,
+        },
+        {
+            "ref_year": 2025,
+            "k_refs": 10,
+            "mean_relevance": 0.85,
+            "p_accept": 0.54,
+            "ci_low": 0.40,
+            "ci_high": 0.68,
+            "p_single_shot": 0.44,
+            "single_shot_ci_low": 0.34,
+            "single_shot_ci_high": 0.54,
+            "recency_logit_offset": -0.72,
+            "overall_mean_rank": 4.2,
+            "overall_percentile": 0.68,
+            "pw_win_rate": 0.50,
+        },
+    ]
+    pooled = calibration.pool_multi_year_predictions(
+        entries,
+        target_year=2027,
+        venue_accept_rate=0.28,
+        venue_noise_ratio=3.15,
+        venue_n_reviewers=3.7,
+    )
+    assert pooled["status"] == "pooled"
+    assert pooled["n_years"] == 2
+    assert pooled["years"][0]["ref_year"] == 2026
+    assert pooled["years"][0]["weight"] > pooled["years"][1]["weight"]
+    assert pooled["year_sensitivity_std"] > 0.0
+    assert "beta=0.68" in pooled["heuristic_prior_note"]
+
+    rank_res = ranking.ComparativeRankResult(
+        candidate_key="cand",
+        model="stub",
+        k_refs=10,
+        n_permutations=1,
+        dim_percentiles={"overall": 0.8, "novelty": 0.85, "methodology": 0.75, "experiments": 0.8, "clarity": 0.8, "veto_resistance": 0.75},
+        dim_mean_ranks={"overall": 3.0, "novelty": 2.5, "methodology": 3.5, "experiments": 3.0, "clarity": 3.0, "veto_resistance": 3.5},
+        pl_margin=0.5,
+        has_rel_scores=False,
+    )
+    cal_pred = {
+        "venue_accept_rate": 0.28,
+        "p_accept": 0.62,
+        "ci_low": 0.48,
+        "ci_high": 0.74,
+        "p_single_shot": 0.50,
+        "single_shot_ci_low": 0.40,
+        "single_shot_ci_high": 0.60,
+        "calibrator_type": "v4_1",
+    }
+    md = report.format_report_markdown(
+        candidate_name="Chain of Belief Verification",
+        venue="ICLR 2027",
+        rank_res=rank_res,
+        cal_pred=cal_pred,
+        cand_dossier={},
+        multi_year_comparison=pooled,
+    )
+    assert "## Multi-Year Stratified Comparison (2 Prior Years)" in md
+    assert "Heuristic Prior Note" in md
+    assert "`67%`" in md
+    assert "2026 (K=10)" in md and "2025 (K=10)" in md
+
+    payload = {
+        "candidate_title": "Chain of Belief Verification",
+        "venue": "ICLR",
+        "year": 2027,
+        "calibration": cal_pred,
+        "ranking": rank_res.to_dict(),
+        "dossier": {},
+        "multi_year_comparison": pooled,
+    }
+    html_en = pdf_report.build_report_html(payload, lang="en")
+    html_zh = pdf_report.build_report_html(payload, lang="zh")
+    assert "Multi-Year Pool" in html_en and "heuristic priors" in html_en
+    assert "跨年分层对照" in html_zh and "经验先验" in html_zh
+
+
+def test_cli_multi_year_args_defaults() -> None:
+    parser = cli.build_parser()
+    parsed = parser.parse_args(["evaluate", "--candidate", "draft.pdf", "--venue", "ICLR"])
+    assert parsed.ref_years == 1
+    assert parsed.multi_year_k is None
+    parsed2 = parser.parse_args(["evaluate", "--candidate", "draft.pdf", "--venue", "ICLR", "--ref-years", "3", "--multi-year-k", "8"])
+    assert parsed2.ref_years == 3
+    assert parsed2.multi_year_k == 8
