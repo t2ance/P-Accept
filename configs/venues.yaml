@@ -94,6 +94,8 @@ venues:
     open_review: false
     main_body_page_limit: 8
     default_accept_rate: 0.215
+    by_year:
+      2026: {accept_rate: 0.189, note: "Official ACL 2026 front matter (2296/12148 unique ARR submissions; 2163 Findings)"}
   SIGMOD:
     full_name: "ACM SIGMOD International Conference on Management of Data"
     domain: "systems_databases"

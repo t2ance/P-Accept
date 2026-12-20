@@ -175,6 +175,12 @@ def test_multi_year_preset_resolution_and_recency_drift() -> None:
     assert [int(p["year"]) for p in iclr_3] == [2026, 2025, 2024]
     nips_3 = presets.resolve_multi_year_presets("NeurIPS", target_year=2026, n_years=3)
     assert [int(p["year"]) for p in nips_3] == [2025, 2024, 2023]
+    acl_2 = presets.resolve_multi_year_presets("ACL", target_year=2027, ref_year=2026, n_years=2)
+    assert [p["key"] for p in acl_2] == ["acl_2026", "acl_2025"]
+    assert acl_2[0]["count"] == 2296
+    assert acl_2[0]["tiers"] == {"award": 12, "main": 2284}
+    acl_3 = presets.resolve_multi_year_presets("ACL", target_year=2027, ref_year=2026, n_years=3)
+    assert [int(p["year"]) for p in acl_3] == [2026, 2025, 2024]
     assert calibration.recency_drift_offset(0) == 0.0
     assert calibration.recency_drift_offset(1) == -0.45
     assert calibration.recency_drift_offset(2) < -0.45
