@@ -90,3 +90,18 @@ def test_codex_dossier_cache_separates_efforts(monkeypatch, tmp_path):
 def test_codex_rejects_invalid_effort_before_launch():
     with pytest.raises(ValueError, match="reasoning effort"):
         create_evaluator("codex-cli:gpt-6.2-sol", reasoning_effort="invalid")
+
+
+def test_codex_default_timeout_is_600s(monkeypatch):
+    seen_timeouts = []
+
+    def fake_run(cmd, **kw):
+        seen_timeouts.append(kw["timeout"])
+        Path(cmd[cmd.index("-o") + 1]).write_text('{"ok": 1}', encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(cli_adapters.subprocess, "run", fake_run)
+    evaluator = create_evaluator("codex:gpt-6.3-astra")
+    assert evaluator.timeout == 600.0
+    evaluator.complete_json("s", "u")
+    assert seen_timeouts == [600.0]
