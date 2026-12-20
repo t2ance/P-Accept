@@ -1629,7 +1629,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     max_chars = args.max_chars if args.max_chars is not None else 70000
     use_vision = use_v2 and not getattr(args, "no_vision", False)
     use_pairwise = use_v2 and not getattr(args, "no_pairwise", False)
-    workers = max(1, int(getattr(args, "workers", 6)))
+    workers = max(1, int(getattr(args, "workers", 8)))
 
     try:
         token_mode = normalize_token_mode(getattr(args, "token_mode", DEFAULT_TOKEN_MODE))
@@ -2402,7 +2402,7 @@ def cmd_wizard(args: argparse.Namespace) -> int:
         protocol_offset=None,
         weights=None,
         max_chars=None,
-        workers=6,
+        workers=8,
         seed=42,
         checkpoint="./p_accept_cache.jsonl",
         no_cache=False,
@@ -2579,7 +2579,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--protocol-offset", type=float, default=None, help="Optional paired unlabeled bridge offset delta for MonotoneBordaCalibrator weights")
     p_eval.add_argument("--weights", default=None, help="Path to listwise calibration_weights.json (default: v4_1 listwise weights)")
     p_eval.add_argument("--max-chars", type=int, default=None, help="Max body chars (default: 70000)")
-    p_eval.add_argument("--workers", type=int, default=6, help="Parallel workers for Stage A/B/C calls (default: 6)")
+    p_eval.add_argument("--workers", type=int, default=8, help="Parallel workers for Stage A/B/C calls (default: 8)")
     p_eval.add_argument("--seed", type=int, default=42)
     p_eval.add_argument("--checkpoint", default=None, help="Optional JSONL cache file (default: ~/.cache/p-accept/eval_cache.jsonl)")
     p_eval.add_argument("--no-cache", action="store_true", help="Disable persistent content-hashed dossier/ranking cache")
