@@ -80,3 +80,24 @@ def test_wrapped_references_line_does_not_truncate_v41_main_body() -> None:
     main_body, _app, _meta = split_body_and_technical_appendix(raw)
     assert "The router cuts training cost by 40 percent." in main_body
     assert "[1] A. Author" not in main_body
+
+
+def test_wrapped_parenthetical_appendix_citation_does_not_split_main_body() -> None:
+    from p_accept.blind import split_body_and_technical_appendix
+
+    raw = (
+        "1 Introduction\n" + FILLER
+        + "\n\nWe evaluate across 42 pairs (protocol and Hull-bootstrap details:\n"
+        + "Appendix C.3). We report Steps/Hull AUC across all controllers.\n\n"
+        + "5.2 Main Results\nTable 2 confirms +1.07 pp gain.\n\n"
+        + "8 Conclusion\nWe conclude.\n\n"
+        + "References\n[1] A. Author. Some paper. 2025.\n\n"
+        + "Appendix C.3: Protocol Details\nFull protocol equations here."
+    )
+    main_body, tech_app, _meta = split_body_and_technical_appendix(raw)
+    assert "5.2 Main Results" in main_body
+    assert "Table 2 confirms +1.07 pp gain." in main_body
+    assert "8 Conclusion" in main_body
+    assert "[1] A. Author" not in main_body
+    assert "Appendix C.3: Protocol Details" in tech_app
+    assert "Full protocol equations here." in tech_app

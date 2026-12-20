@@ -618,13 +618,22 @@ def _is_wrapped_appendix_prose_match(text: str, match: re.Match[str]) -> bool:
         last_char = prev_line[-1]
         raw_last_tok = prev_line.split()[-1]
         clean_last_tok = raw_last_tok.strip("\"'([{*.,;:)]}")
-        if last_char in ",;(-–—[":
+        if (
+            last_char in ",;(-–—["
+            or prev_line.count("(") > prev_line.count(")")
+            or prev_line.count("[") > prev_line.count("]")
+        ):
             prev_incomplete = True
         elif last_char not in ".!?:;)]":
             if (clean_last_tok.isalpha() and clean_last_tok.islower()) or raw_last_tok.lower().rstrip(".,;:") in {
                 "see", "cf", "vs", "e.g", "i.e", "in", "to", "of", "from", "with", "and", "or", "by", "on", "at", "for", "sec", "app",
             }:
                 prev_incomplete = True
+
+    # A real Appendix heading never immediately closes a parenthetical citation or takes a comma/semicolon
+    # right after the appendix identifier (e.g., "Appendix C.3). We report...", "Appendix B), where...").
+    if re.match(r"(?i)^appendix(?:\s+(?-i:[A-Z0-9]+)(?:\.\d+)*)?\s*[)\],;]", header_raw):
+        return True
 
     if header_raw.lower().rstrip(".:") == "appendix":
         if prev_incomplete:
