@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="P-Accept Archival Optical Metrology Icon">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1324"/>
+      <stop offset="55%" stop-color="#13213B"/>
+      <stop offset="100%" stop-color="#1B2E52"/>
+    </linearGradient>
+    <linearGradient id="brass" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F2DC9F"/>
+      <stop offset="55%" stop-color="#D4AF63"/>
+      <stop offset="100%" stop-color="#B68D40"/>
+    </linearGradient>
+  </defs>
+  <!-- Obsidian-Sapphire rounded medallion -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)" stroke="url(#brass)" stroke-width="3.5"/>
+  <!-- Subtle vernier precision ticks -->
+  <g stroke="#E5C887" stroke-opacity="0.35" stroke-width="2" stroke-linecap="round">
+    <line x1="94" y1="34" x2="99" y2="29"/>
+    <line x1="34" y1="94" x2="29" y2="99"/>
+    <line x1="34" y1="34" x2="29" y2="29"/>
+    <line x1="94" y1="94" x2="99" y2="99"/>
+  </g>
+  <!-- Outer champagne-gold calibration ring -->
+  <circle cx="64" cy="64" r="40" fill="none" stroke="url(#brass)" stroke-width="4.5"/>
+  <!-- Cardinal crosshairs -->
+  <g stroke="url(#brass)" stroke-width="4.5" stroke-linecap="round">
+    <line x1="64" y1="15" x2="64" y2="33"/>
+    <line x1="64" y1="95" x2="64" y2="113"/>
+    <line x1="15" y1="64" x2="33" y2="64"/>
+    <line x1="95" y1="64" x2="113" y2="64"/>
+  </g>
+  <!-- Inner optical cobalt aperture ring -->
+  <circle cx="64" cy="64" r="19" fill="none" stroke="#60A5FA" stroke-width="4.5"/>
+  <!-- Crisp ivory focal reticle center -->
+  <circle cx="64" cy="64" r="6" fill="#F8FAFC"/>
+</svg>

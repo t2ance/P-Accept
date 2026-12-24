@@ -156,7 +156,7 @@ def test_4d_semantic_rerank_search_and_markdown_table(tmp_path: Path, monkeypatc
         cand_dossier={},
         protocol_audit={"references": [ref_audit.to_dict()]},
     )
-    assert "| # | Prior-Year Accepted Peer | Tier | Type | 4D Rel (T/P/M/C) | Blind Rank | Pages | Source |" in md
+    assert "| # | Accepted Peer | Tier | Type | 4D Rel (T/P/M/C) | Blind Rank | Pages | Source |" in md
     assert "empirical study" in md
     assert "`4.80` (5/5/4/5)" in md
 

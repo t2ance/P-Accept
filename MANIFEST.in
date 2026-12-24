@@ -4,4 +4,5 @@ recursive-include configs *
 recursive-include data/presets *
 recursive-include prompts *
 recursive-include .agents/skills/p-accept *
+recursive-include src/p_accept/gui/static *
 include setup.py

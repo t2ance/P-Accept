@@ -1,17 +1,24 @@
 <div align="center">
 
-# P-Accept v4.1
+<h1><img src="figures/p_accept_icon.svg" width="40" height="40" alt="P-Accept" align="absmiddle">&nbsp; P-Accept v4.2</h1>
 
 ### Know where your paper stands — *before* you wait months for reviews.
 
 **Compare your draft with real papers accepted at your target conference. Get an acceptance estimate and a review you can use to revise it.**
 
-[English](README.md) · [简体中文](README_CN.md) · [How it works (YouTube)](https://youtu.be/Ruo38LDmRMA) · [Quick start](#quick-start) · [Example report](examples/example_report_ICLR2025_Oral.pdf) · [Results](RESULTS.md)
+**How P-Accept works** · [English video (YouTube)](https://youtu.be/ANQ8s4Qlc74) · [中文视频（哔哩哔哩）](https://www.bilibili.com/video/BV1gtU5zcEC9)
 
-[![Version](https://img.shields.io/badge/version-v4.1-0f172a.svg)](pyproject.toml)
+**Full deep-dive explainer** · [English video (YouTube)](https://youtu.be/Ruo38LDmRMA) · [中文视频（哔哩哔哩）](https://www.bilibili.com/video/BV1URUBzfEJx/)
+
+[English](README.md) · [简体中文](README_CN.md) · [Quick start](#quick-start) · [Local GUI](#local-gui-workbench-new-in-v42) · [Example report](examples/example_report_ICLR2025_Oral.pdf) · [Results](RESULTS.md)
+
+[![Version](https://img.shields.io/badge/version-v4.2-0f172a.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-1d4ed8.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0d9488.svg)](LICENSE)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-Codex%20%C2%B7%20Claude%20%C2%B7%20Gemini%20%C2%B7%20Cursor-15803d.svg)](#quick-start)
+
+<a href="https://trendshift.io/repositories/409813?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-409813" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/409813/daily?language=Python&amp;theme=dark" alt="mikutyan4%2FP-Accept | Trendshift" width="250" height="55"/></a>
+<a href="https://trendshift.io/repositories/409813?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-409813" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/409813/daily?theme=dark" alt="mikutyan4%2FP-Accept | Trendshift" width="250" height="55"/></a>
 
 </div>
 
@@ -20,6 +27,20 @@
 **An AI reviewer gives your paper 7/10. How would it score the papers that got in?**
 
 By default, P-Accept finds ten related papers accepted at your target conference the year before, removes identifying details, and shuffles your draft in with them.
+
+## Local GUI Workbench (New in v4.2)
+
+Prefer clicking options and inspecting your manuscript side-by-side instead of typing CLI flags? **P-Accept v4.2** adds a local-first browser workbench that auto-binds a free loopback port with zero extra dependencies and a built-in Low-Power mode for older laptops.
+
+[![P-Accept v4.2 local GUI workbench showing a calibrated Strong Accept verdict card, calibration ruler, V-H diagnostics, and side-by-side Report PDF.](figures/v42_gui_preview.png)](examples/example_report_CLM_ICLR2027.pdf)
+
+- **Interactive setup & zero-token previews:** Drag and drop a PDF or Markdown draft (rendered offline with Markdown + LaTeX math), pick any venue and token mode, and preview matched same-field peers or blind-masked excerpts locally before spending a single LLM token.
+- **Live pipeline tracking & side-by-side PDF viewer:** Watch real-time stage progress, inspect calibration and V-H diagnostics alongside the rendered EN/中文 Report PDF, browse built-in example reports, or send feedback to the core team in one click.
+- **Zero extra LLM tokens — safe to close anytime:** Launching the GUI adds **zero extra token cost**. When triggered through your AI agent (`Codex`, `Claude Code`, `Gemini`, `Cursor`), the agent opens the local page in the background **and still outputs its full verdict, revision priorities, and PDF path directly in chat**, so you can close the browser tab anytime with zero disruption.
+
+```bash
+p-accept gui --port 0 --open --background
+```
 
 ## What's new in v4.1?
 
@@ -38,6 +59,8 @@ Even v3.0 could give Paper B a high score. In v4.1 the reviewer considers two qu
 
 That distinction matters when you revise. If the idea is strong but the evidence is thin, a well-chosen experiment could help. If a simpler method already solves the problem, adding more tables may do little.
 
+**How P-Accept assesses novelty** · [English video (YouTube)](https://youtu.be/Ruo38LDmRMA) · [中文视频（哔哩哔哩）](https://www.bilibili.com/video/BV1URUBzfEJx/)
+
 [![In 243 simulated comparisons the lower-novelty profile tied or won 220 times with v2.7, 182 times with v4 ruler, and zero times with v4.1.](figures/v41_novelty.svg)](results/v41/v41_cv_summary.json)
 
 [This simulation](experiments/cv_v41_validation.py) pairs 27 polished, low-novelty score profiles with 9 more original profiles with weaker execution. It tests the scoring rule. Recognizing novelty in a real manuscript is a separate challenge.
@@ -46,10 +69,10 @@ That distinction matters when you revise. If the idea is strong but the evidence
 
 ## Quick start
 
-You'll need Python 3.10+ and access to an AI model. These commands install the v4.1 development branch on macOS or Linux.
+You'll need Python 3.10+ and access to an AI model. These commands install P-Accept on macOS or Linux.
 
 ```bash
-git clone --branch feat/dev4.0 https://github.com/mikutyan4/P-Accept.git
+git clone https://github.com/mikutyan4/P-Accept.git
 cd P-Accept
 python3 -m venv .venv
 source .venv/bin/activate
@@ -66,15 +89,27 @@ Replace `codex` with `claude`, `gemini`, `cursor`, or `all` as needed. Open your
 
 > Use P-Accept to review `draft.pdf` for ICLR 2027. Generate a PDF report and tell me which revision would make the biggest difference.
 
+If you invoke P-Accept without naming a specific paper file, your agent automatically opens the local GUI workbench first so you can drag and drop a draft visually (or simply reply with the file path in chat).
+
 ### Or run it from the terminal
 
 ```bash
 p-accept evaluate --candidate ./draft.pdf --venue ICLR --year 2027 --out ./report.pdf
 ```
 
-Prefer a guided setup? Run `p-accept wizard`. For a Chinese PDF, add `--lang zh` to the evaluation command.
+Prefer a guided setup? Run `p-accept gui --port 0 --open --background` for the local visual workbench, or `p-accept wizard` in the terminal. For a Chinese PDF, add `--lang zh` to the evaluation command.
 
 **Before reviewing an unpublished draft**, check your model provider. Automatic selection can use a configured API and consume paid quota. Blinding happens locally, but a cloud evaluator receives manuscript content, which can include page images. You can select a provider explicitly with `--model`.
+
+### Check your figures
+
+```bash
+p-accept figures --candidate ./draft.pdf --html
+```
+
+This reads the PDF only. For every figure it reports the size and contrast of the lettering at print size, the resolution of embedded images, colors that look alike with red-green color blindness, and Type 3 fonts, and it writes a Markdown and a JSON file; with `--html` it also writes a page that shows each figure beside its findings. It calls no model, uses no tokens, and is not part of P(Accept). Add `--lang zh` for a Chinese report.
+
+Add `--review` to also have a vision model answer a fixed checklist about the figures (caption, consistency, layout). This is off by default and uses tokens; `--passes 1` halves the cost.
 
 ## What you get
 
@@ -112,10 +147,22 @@ Ask your agent to use **Min** for a first look or add `--token-mode standard` fo
 
 [![Match ten papers, hide identities, compare value and evidence, and produce a review.](figures/v41_workflow.svg)](prompts/README.md)
 
-1. **Find comparable papers.** P-Accept searches 55,787 paper records across 22 conferences and retrieves available PDFs. Preview the matches with `p-accept search-peers --candidate ./draft.pdf --venue ICLR --year 2027`.
+1. **Find comparable papers.** P-Accept searches 66,663 paper records across 22 conferences and retrieves available PDFs. Preview the matches with `p-accept search-peers --candidate ./draft.pdf --venue ICLR --year 2027`.
 2. **Blind the review.** The program removes identifying cues, checks for remaining identifiers, and shuffles the papers. The evaluator reviews the supplied material without web search.
 3. **Rank and challenge.** Reviewers compare papers in different orders, check selected pairs in both directions, and look for evidence that supports or rules out serious objections.
 4. **Estimate acceptance.** P-Accept combines the comparisons with historical review data and the venue's acceptance rate. The report includes an uncertainty interval.
+
+### Choosing a reference pool for ICML 2027
+
+An ICML 2027 review uses **ICML 2026** peers by default. To compare with newer papers, select **ICLR 2027** in the GUI or wizard, or pass `--ref-venue ICLR` to `evaluate` or `search-peers`.
+
+```bash
+p-accept evaluate --candidate ./draft.pdf --venue ICML --year 2027 --ref-venue ICLR --out ./review.pdf
+```
+
+Each run uses one pool and produces one report. You can also choose any bundled preset catalog as an alternate reference pool in the GUI workbench (**Other Preset Pool**) or via `--ref-venue <VENUE> --ref-year <YEAR>`. The target prior, reviewer noise and page limit always stay with `--venue` / `--year`. ICLR 2027 peers use the same-year recency adjustment for 2027 targets. To supply local papers, use `--refs-dir PATH` with top references in `PATH/oral/`. Cross-venue preset runs match files to the accepted catalog by title or provenance. Ordinary ICLR 2027 evaluations still default to ICLR 2026 peers.
+
+The [ICLR 2027 catalog](DATA_SOURCES.md#iclr-2027) includes 10,876 accepted papers. For Stage 2, the 39 with unanimous 4/4 reviews serve as **provisional Best Paper / Oral references** pending official designations. Preview these locally with `p-accept search-peers --candidate ./draft.pdf --venue ICLR --ref-year 2027 --oral-only`.
 
 ### Can I use this outside AI?
 

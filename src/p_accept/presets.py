@@ -74,6 +74,7 @@ _OPENREVIEW_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
 }
 _FEATURED_TIERS = {"award", "oral", "spotlight"}
+PROVISIONAL_TOP = "provisional_top"
 _HTTP_ERRORS = (OSError, ValueError, http.client.HTTPException)
 _HEADERS = {"User-Agent": "P-Accept (academic research tool)"}
 _RETRIEVAL_CACHE_VERSION = "v2_4dim"
@@ -125,6 +126,34 @@ def min_pages_for_venue(venue: str) -> int:
     return 7 if normalize_venue_name(venue) in _FULL_LENGTH_VENUES else 5
 
 
+def reference_pool_choice(
+    venue: str, year: int | None, ref_venue: str | None, ref_year: int | None,
+) -> tuple[str, int | None]:
+    """Resolve the peer reference venue & year without changing the target venue or its prior."""
+    if not ref_venue or not str(ref_venue).strip():
+        return venue, ref_year
+    ref = normalize_venue_name(ref_venue)
+    target = normalize_venue_name(venue)
+    # Convenient default year mapping for ICML 2027 when --ref-year is omitted.
+    if target == "ICML" and year == 2027 and ref_year is None:
+        if ref == "ICLR":
+            return ref, 2027
+        if ref == "ICML":
+            return ref, 2026
+    if ref != target:
+        preset = resolve_preset(ref, target_year=year, ref_year=ref_year)
+        if not preset or (ref_year is not None and int(preset["year"]) != int(ref_year)):
+            if ref_year is not None:
+                raise ValueError(f"No bundled preset catalog found for {ref} {ref_year}.")
+            raise ValueError(f"No bundled preset catalog found for reference venue '{ref}'.")
+        return preset["venue"], int(preset["year"])
+    if ref_year is not None:
+        preset = resolve_preset(ref, ref_year=ref_year)
+        if preset is not None and int(preset["year"]) != int(ref_year):
+            raise ValueError(f"No bundled preset catalog found for {ref} {ref_year}.")
+    return ref, ref_year
+
+
 def resolve_preset(
     venue: str, target_year: int | None = None, ref_year: int | None = None
 ) -> dict | None:
@@ -174,6 +203,16 @@ def load_preset_papers(preset_entry: dict) -> list[dict]:
     """Decompress a catalog's paper records."""
     with gzip.open(_presets_dir() / preset_entry["filename"], "rt", encoding="utf-8") as papers:
         return json.load(papers)
+
+
+def provisional_preset(venue: str, year: int | None = None) -> dict | None:
+    """Use a temporary cohort only while its exact catalog declares one."""
+    preset = resolve_preset(venue, ref_year=year)
+    if not preset or (year is not None and int(preset["year"]) != year):
+        return None
+    if preset.get(PROVISIONAL_TOP, {}).get("official") is False and preset["tiers"].get(PROVISIONAL_TOP):
+        return preset
+    return None
 
 
 def title_tokens(title: str) -> set[str]:
@@ -981,6 +1020,8 @@ def download_preset_peers(
             metadata["contribution_type"] = paper.get("contribution_type")
         if paper.get("candidate_contribution_type"):
             metadata["candidate_contribution_type"] = paper.get("candidate_contribution_type")
+        if paper.get("tier") == PROVISIONAL_TOP:
+            metadata.update(proxy_basis=paper["proxy_basis"], review_count=paper["review_count"])
         cached = provenance.get(dest.name, {})
         data = None
         pages = 0

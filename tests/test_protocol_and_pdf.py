@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,6 +55,17 @@ def test_legacy_review_routes_disabled_in_cli(tmp_path: Path, capsys) -> None:
             parser.parse_args(["evaluate", "--candidate", "draft.pdf", "--venue", "ICLR", "--prompt-version", legacy_pv])
         assert cmd_evaluate(SimpleNamespace(pipeline="v2", prompt_version=legacy_pv)) == 2
         assert "Disabled review route" in capsys.readouterr().err
+
+
+def test_skill_evaluate_example_uses_cli_mode_defaults() -> None:
+    skill = Path(__file__).resolve().parents[1] / ".agents/skills/p-accept/SKILL.md"
+    blocks = skill.read_text(encoding="utf-8").split("```bash\n")[1:]
+    example = next(block.split("```")[0] for block in blocks if block.startswith("p-accept evaluate "))
+    argv = shlex.split(example.replace("\\\n", " "))
+    args = build_parser().parse_args(argv[1:])
+    assert args.token_mode == "save"
+    assert args.k is None and args.permutations is None
+    assert validate_protocol_args(args) == []
 
 
 def test_validate_protocol_args_flags_every_shortcut() -> None:

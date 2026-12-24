@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en" data-mode="standard" data-contrast="normal">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>P-Accept v4.2: Archival Optical Metrology Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Ccircle cx='12' cy='12' r='9.5' stroke='%230B1324' stroke-width='1.8'/%3E%3Ccircle cx='12' cy='12' r='4.5' stroke='%23C9A45C' stroke-width='1.8'/%3E%3Cline x1='12' y1='1.5' x2='12' y2='5.5' stroke='%230B1324' stroke-width='1.6'/%3E%3Cline x1='12' y1='18.5' x2='12' y2='22.5' stroke='%230B1324' stroke-width='1.6'/%3E%3Cline x1='1.5' y1='12' x2='5.5' y2='12' stroke='%230B1324' stroke-width='1.6'/%3E%3Cline x1='18.5' y1='12' x2='22.5' y2='12' stroke='%230B1324' stroke-width='1.6'/%3E%3Ccircle cx='12' cy='12' r='1.6' fill='%231D4ED8'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Persistent 56px Quiet-Luxury Obsidian-Sapphire Masthead -->
+    <header class="masthead" role="banner">
+      <div class="masthead-left">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" fill="none">
+            <circle cx="12" cy="12" r="9.5" stroke="#E5C887" stroke-width="1.5"/>
+            <circle cx="12" cy="12" r="4.5" stroke="#60A5FA" stroke-width="1.6"/>
+            <line x1="12" y1="1.5" x2="12" y2="5.5" stroke="#E5C887" stroke-width="1.4"/>
+            <line x1="12" y1="18.5" x2="12" y2="22.5" stroke="#E5C887" stroke-width="1.4"/>
+            <line x1="1.5" y1="12" x2="5.5" y2="12" stroke="#E5C887" stroke-width="1.4"/>
+            <line x1="18.5" y1="12" x2="22.5" y2="12" stroke="#E5C887" stroke-width="1.4"/>
+            <circle cx="12" cy="12" r="1.5" fill="#F8FAFC"/>
+          </svg>
+          <span class="brand-wordmark">P-Accept</span>
+          <span class="brand-version" data-i18n="brandVersion">v4.2</span>
+        </div>
+
+        <nav class="mode-tabs" role="tablist" aria-label="Workbench modes">
+          <button type="button" class="mode-tab" role="tab" id="tab-configure" data-view="configure" aria-selected="true" data-i18n="tabConfigure">Configure</button>
+          <button type="button" class="mode-tab" role="tab" id="tab-live" data-view="live" aria-selected="false" data-i18n="tabLive">Live Run</button>
+          <button type="button" class="mode-tab" role="tab" id="tab-report" data-view="report" aria-selected="false" data-i18n="tabReport">Forensic Report</button>
+        </nav>
+      </div>
+
+      <div class="masthead-right">
+        <div class="archive-strip" id="archive-strip" aria-label="Sample archive reports">
+          <span class="archive-label" data-i18n="archiveLabel">Samples</span>
+          <span id="sample-buttons"></span>
+        </div>
+        <button type="button" class="btn-masthead" id="btn-benchmarks" data-i18n="btnBenchmarks">Benchmarks</button>
+        <button type="button" class="btn-masthead" id="btn-videos" aria-expanded="false" aria-controls="video-popover">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"/>
+            <polygon points="10 8 16 12 10 16 10 8" fill="currentColor" stroke="none"/>
+          </svg>
+          <span data-i18n="btnVideos">Videos</span>
+        </button>
+        <button type="button" class="btn-masthead btn-feedback-trigger" id="btn-feedback" data-i18n="btnFeedback">Feedback</button>
+        <!-- Independent top-right Language + GitHub + Display Settings cluster -->
+        <div class="masthead-utility">
+          <button type="button" class="btn-lang-toggle" id="btn-lang" aria-label="Switch language">中文</button>
+          <a class="btn-icon-link" id="btn-github" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z"/>
+            </svg>
+          </a>
+          <button type="button" class="btn-settings-icon" id="btn-display-settings" aria-expanded="false" aria-controls="settings-popover" aria-label="Display settings" title="Display &amp; Performance">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3.2"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Official Explainer Videos Popover -->
+    <div class="settings-popover video-popover hidden" id="video-popover" role="region" aria-labelledby="video-popover-title">
+      <div class="settings-popover-head">
+        <span class="settings-popover-title" id="video-popover-title" data-i18n="videosTitle">How P-Accept Works</span>
+      </div>
+      <div id="video-popover-body"></div>
+    </div>
+
+    <!-- Display & Performance Preferences Popover -->
+    <div class="settings-popover hidden" id="settings-popover" role="region" aria-labelledby="settings-popover-title">
+      <div class="settings-popover-head">
+        <span class="settings-popover-title" id="settings-popover-title" data-i18n="settingsTitle">Display &amp; Performance</span>
+      </div>
+      <button type="button" class="setting-row" id="btn-low-power" role="switch" aria-checked="false" aria-pressed="false">
+        <span class="setting-copy">
+          <strong data-i18n="btnLowPower">Low-Power Mode</strong>
+          <span data-i18n="lowPowerDesc">Disables background textures, shadows, and animations for older laptops.</span>
+        </span>
+        <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+      </button>
+      <button type="button" class="setting-row" id="btn-contrast" role="switch" aria-checked="false" aria-pressed="false">
+        <span class="setting-copy">
+          <strong data-i18n="btnHighContrast">High Contrast</strong>
+          <span data-i18n="highContrastDesc">Strengthens borders and ink contrast for bright rooms or readability.</span>
+        </span>
+        <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+      </button>
+    </div>
+
+    <!-- Local Server Disconnected Banner (hidden unless fetch fails) -->
+    <div class="disconnect-bar hidden" id="disconnect-bar" role="alert">
+      <span id="disconnect-msg" data-i18n="serverDisconnected">Local P-Accept server disconnected. Restart with p-accept gui --port 0 --open to reconnect.</span>
+      <button type="button" class="btn-control" id="btn-retry-connect" data-i18n="btnRetry">Retry</button>
+    </div>
+
+    <!-- Live Run Dynamic Progress Ribbon -->
+    <section class="progress-ribbon hidden" id="progress-ribbon" aria-live="polite">
+      <div class="ribbon-inner">
+        <div class="ribbon-top">
+          <div class="ribbon-status">
+            <span class="ribbon-dot state-idle" id="ribbon-dot" aria-hidden="true"></span>
+            <span class="ribbon-stage-name" id="ribbon-stage">Idle</span>
+            <span class="ribbon-message" id="ribbon-msg"></span>
+          </div>
+          <div class="ribbon-meta">
+            <div class="ribbon-stat">
+              <span class="ribbon-stat-label" data-i18n="ribbonProgress">Progress</span>
+              <span class="ribbon-stat-val num" id="ribbon-progress">0%</span>
+            </div>
+            <div class="ribbon-stat">
+              <span class="ribbon-stat-label" data-i18n="ribbonElapsed">Elapsed</span>
+              <span class="ribbon-stat-val timer-val" id="ribbon-elapsed">00:00</span>
+            </div>
+            <div class="ribbon-stat">
+              <span class="ribbon-stat-label" data-i18n="ribbonCache">Cache hits</span>
+              <span class="ribbon-stat-val num" id="ribbon-cache">0</span>
+            </div>
+            <button type="button" class="btn-danger" id="btn-cancel-job" data-i18n="btnCancelJob">Cancel Run</button>
+          </div>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-bar-role">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Mobile Sticky View Switcher (only shown on narrow screens <= 860px) -->
+    <div class="mobile-view-switch" role="tablist" aria-label="Mobile pane view">
+      <button type="button" class="mobile-switch-btn" role="tab" id="mobile-btn-workbench" aria-selected="true" data-i18n="mobileWorkbench">Workbench</button>
+      <button type="button" class="mobile-switch-btn" role="tab" id="mobile-btn-specimen" aria-selected="false" data-i18n="mobileSpecimen">Document</button>
+    </div>
+
+    <!-- Split-Pane Main Workspace -->
+    <main class="workspace" id="workspace" data-mobile-pane="workbench">
+      <!-- LEFT PANE -->
+      <section class="pane-left" id="pane-left" aria-label="Workbench controls and ledger">
+        <div id="view-configure"></div>
+        <div id="view-live" class="hidden"></div>
+        <div id="view-report" class="hidden"></div>
+      </section>
+
+      <!-- DRAGGABLE RESIZER -->
+      <div class="pane-resizer" id="pane-resizer" role="separator" aria-orientation="vertical" aria-label="Resize split panes" tabindex="0"></div>
+
+      <!-- RIGHT PANE: Archival Specimen Light-Table -->
+      <aside class="pane-right" id="pane-right" aria-label="Specimen viewer">
+        <div class="viewer-header">
+          <div class="viewer-tabs" role="tablist" aria-label="Specimen tabs">
+            <button type="button" class="viewer-tab" role="tab" id="vtab-candidate" data-vtab="candidate" aria-selected="true" data-i18n="vtabCandidate">Candidate PDF</button>
+            <button type="button" class="viewer-tab" role="tab" id="vtab-report" data-vtab="report" aria-selected="false" data-i18n="vtabReport">Report PDF</button>
+            <button type="button" class="viewer-tab" role="tab" id="vtab-peers" data-vtab="peers" aria-selected="false" data-i18n="vtabPeers">Same-Field Peers</button>
+            <button type="button" class="viewer-tab" role="tab" id="vtab-blind" data-vtab="blind" aria-selected="false" data-i18n="vtabBlind">Blind Masking</button>
+          </div>
+          <div class="viewer-tools" id="viewer-tools"></div>
+        </div>
+        <div class="viewer-body" id="viewer-body"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Session Token Unlock Modal -->
+  <div class="modal-backdrop hidden" id="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <form class="modal-dialog" id="auth-form">
+      <div class="modal-head">
+        <h2 class="modal-title" id="auth-modal-title" data-i18n="authTitle">Local Session Unlock</h2>
+      </div>
+      <p data-i18n="authDesc">Enter the session token printed by p-accept gui to unlock this local workbench.</p>
+      <div class="field">
+        <label for="auth-token-input" data-i18n="authPlaceholder">Session token</label>
+        <input type="password" id="auth-token-input" autocomplete="off" required>
+      </div>
+      <div class="banner error hidden" id="auth-error"></div>
+      <div class="modal-actions">
+        <button type="submit" class="btn-primary" data-i18n="authSubmit">Unlock Session</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Amber Protocol Guard Modal -->
+  <div class="modal-backdrop hidden" id="override-modal" role="dialog" aria-modal="true" aria-labelledby="override-modal-title">
+    <form class="modal-dialog modal-amber" id="override-form">
+      <div class="modal-head">
+        <h2 class="modal-title" id="override-modal-title" data-i18n="overrideTitle">Protocol Deviation Approval Required</h2>
+      </div>
+      <p data-i18n="overrideDesc">The selected configuration departs from the standard P-Accept protocol or frontier model bar. Review each item and enter a written reason to proceed.</p>
+      <div id="override-deviations"></div>
+      <div class="field" style="margin-top: 12px;">
+        <label for="override-reason" data-i18n="overrideReasonLabel">Written approval reason</label>
+        <textarea id="override-reason" required data-i18n-placeholder="overrideReasonPlaceholder" placeholder="Explain why this override is acceptable for this run."></textarea>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" id="override-cancel" data-i18n="overrideCancel">Cancel</button>
+        <button type="submit" class="btn-primary" data-i18n="overrideConfirm">Approve Override &amp; Start</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Benchmarks & Methodology Modal -->
+  <div class="modal-backdrop hidden" id="bench-modal" role="dialog" aria-modal="true" aria-labelledby="bench-modal-title">
+    <div class="modal-dialog modal-luxury">
+      <div class="modal-crest-head">
+        <h2 class="modal-title" id="bench-modal-title" data-i18n="benchTitle">Verified v4.2 Methodology &amp; Benchmarks</h2>
+        <button type="button" class="btn-masthead" id="bench-close" data-i18n="btnClose">Close</button>
+      </div>
+      <div class="modal-body-pad" id="bench-body"></div>
+    </div>
+  </div>
+
+  <!-- Core Dev Team Feedback Modal (README Official Form) -->
+  <div class="modal-backdrop hidden" id="feedback-modal" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title">
+    <div class="modal-dialog modal-luxury">
+      <div class="modal-crest-head">
+        <h2 class="modal-title" id="feedback-modal-title" data-i18n="feedbackTitle">Send Feedback to the P-Accept Core Team</h2>
+        <button type="button" class="btn-masthead" id="feedback-close" data-i18n="btnClose">Close</button>
+      </div>
+      <div class="modal-body-pad" id="feedback-body"></div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

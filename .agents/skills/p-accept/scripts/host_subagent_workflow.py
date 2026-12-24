@@ -141,12 +141,20 @@ def _is_quota_error(exc: BaseException | str) -> bool:
     return "429" in msg or "resource_exhausted" in low or "rate limit" in low or "quota" in low
 
 
-async def _run_cli(cmd: list[str], cwd: Path, repo_root: Path) -> tuple[int, str, str]:
+async def _run_cli(
+    cmd: list[str],
+    cwd: Path,
+    repo_root: Path,
+    *,
+    progress_file: str | None = None,
+) -> tuple[int, str, str]:
     env = dict(os.environ)
     src_dir = repo_root / "src"
     if src_dir.is_dir():
         cur_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{cur_pp}" if cur_pp else str(src_dir)
+    if progress_file:
+        env["P_ACCEPT_PROGRESS_FILE"] = str(progress_file)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=str(cwd),
@@ -294,8 +302,13 @@ async def run_host_subagent_pipeline(
     max_retries = max(1, int(raw_args.get("max_retries", 2)))
     timeout_s = max(60, int(raw_args.get("timeout_s", 480)))
 
+    raw_progress = raw_args.get("progress_file")
+    progress_file = str(raw_progress).strip() if raw_progress else (os.environ.get("P_ACCEPT_PROGRESS_FILE") or "").strip() or None
     cli_prefix, python_exe = _resolve_runner(repo_root, raw_args.get("python_bin"))
-    exec_cli = cli_runner or _run_cli
+    if cli_runner is not None:
+        exec_cli = cli_runner
+    else:
+        exec_cli = lambda cmd, cwd, rr: _run_cli(cmd, cwd, rr, progress_file=progress_file)
     validate_disk = disk_validator or (
         lambda p, t: _validate_disk_task_json(p, t, python_exe=python_exe, repo_root=repo_root)
     )

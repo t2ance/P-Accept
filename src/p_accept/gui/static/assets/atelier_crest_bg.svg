@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
+  <defs>
+    <linearGradient id="sapphire" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1324"/>
+      <stop offset="52%" stop-color="#121F38"/>
+      <stop offset="100%" stop-color="#192A4A"/>
+    </linearGradient>
+    <radialGradient id="brassGlow" cx="84%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#C9A45C" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0B1324" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="goldHair" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#C9A45C" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#C9A45C" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#E5C887" stop-opacity="0.65"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="220" fill="url(#sapphire)"/>
+  <rect width="960" height="220" fill="url(#brassGlow)"/>
+  <!-- Subtle horizontal optical baseline -->
+  <line x1="0" y1="219" x2="960" y2="219" stroke="url(#goldHair)" stroke-width="1.2"/>
+  <line x1="420" y1="110" x2="960" y2="110" stroke="#C9A45C" stroke-opacity="0.10" stroke-width="0.75" stroke-dasharray="3 5"/>
+  <!-- Swiss-horology / optical astrolabe calibration arcs on right third -->
+  <g transform="translate(808, 110)" fill="none">
+    <circle r="168" stroke="#C9A45C" stroke-opacity="0.14" stroke-width="0.9"/>
+    <circle r="134" stroke="#E2E8F0" stroke-opacity="0.10" stroke-width="0.75" stroke-dasharray="2 6"/>
+    <circle r="102" stroke="#C9A45C" stroke-opacity="0.22" stroke-width="1"/>
+    <circle r="70" stroke="#93C5FD" stroke-opacity="0.14" stroke-width="0.75"/>
+    <circle r="40" stroke="#C9A45C" stroke-opacity="0.18" stroke-width="0.8"/>
+    <!-- Vernier compass lines -->
+    <line x1="-185" y1="0" x2="185" y2="0" stroke="#C9A45C" stroke-opacity="0.12" stroke-width="0.75"/>
+    <line x1="0" y1="-185" x2="0" y2="185" stroke="#C9A45C" stroke-opacity="0.12" stroke-width="0.75"/>
+    <line x1="-122" y1="-122" x2="122" y2="122" stroke="#E2E8F0" stroke-opacity="0.06" stroke-width="0.7"/>
+    <line x1="122" y1="-122" x2="-122" y2="122" stroke="#E2E8F0" stroke-opacity="0.06" stroke-width="0.7"/>
+    <!-- Precision tick accents along r=102 -->
+    <path d="M0,-108 L0,-96 M108,0 L96,0 M0,108 L0,96 M-108,0 L-96,0" stroke="#E5C887" stroke-opacity="0.45" stroke-width="1.2"/>
+    <path d="M51,-88 L46,-80 M88,-51 L80,-46 M88,51 L80,46 M51,88 L46,80 M-51,88 L-46,80 M-88,51 L-80,46 M-88,-51 L-80,-46 M-51,-88 L-46,-80" stroke="#C9A45C" stroke-opacity="0.28" stroke-width="0.9"/>
+    <!-- Swept elliptical peer-orbit curves -->
+    <ellipse rx="164" ry="52" transform="rotate(-18)" stroke="#C9A45C" stroke-opacity="0.16" stroke-width="0.85"/>
+    <ellipse rx="142" ry="44" transform="rotate(24)" stroke="#93C5FD" stroke-opacity="0.11" stroke-width="0.75"/>
+  </g>
+</svg>

@@ -37,6 +37,7 @@ AGENT_BRIEF.md
 AGENTS.md
 CLAUDE.md
 scratch/
+.p_accept_gui/
 *.tmp
 
 # OS & editor junk

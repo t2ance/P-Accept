@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -9,9 +10,16 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 
 @dataclass
@@ -225,8 +233,34 @@ def extract_json_object(text: str) -> dict[str, Any]:
     raise ValueError(f"Could not extract valid JSON object from model output: {text[:300]!r}")
 
 
+@contextmanager
+def _file_lock(file_obj: Any, *, exclusive: bool) -> Iterator[None]:
+    """Acquire an advisory POSIX file lock around checkpoint I/O when supported."""
+    if fcntl is None:
+        yield
+        return
+    try:
+        fd = file_obj.fileno()
+    except (AttributeError, io.UnsupportedOperation):
+        yield
+        return
+    lock_mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    locked = False
+    try:
+        fcntl.flock(fd, lock_mode)
+        locked = True
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOLCK):
+            raise
+    try:
+        yield
+    finally:
+        if locked:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 class CheckpointStore:
-    """Thread-safe, append-only JSONL cache for resumable experiment runs."""
+    """Thread- and process-safe, append-only JSONL cache for resumable runs."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -235,19 +269,20 @@ class CheckpointStore:
         self._cache: dict[str, dict[str, Any]] = {}
         if self.path.exists():
             with self.path.open("rb") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line.decode("utf-8"))
-                        if not isinstance(rec, dict):
+                with _file_lock(f, exclusive=False):
+                    for line in f:
+                        line = line.strip()
+                        if not line:
                             continue
-                        key = rec.get("cache_key")
-                        if isinstance(key, str):
-                            self._cache[key] = rec
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        continue
+                        try:
+                            rec = json.loads(line.decode("utf-8"))
+                            if not isinstance(rec, dict):
+                                continue
+                            key = rec.get("cache_key")
+                            if isinstance(key, str):
+                                self._cache[key] = rec
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            continue
 
     @staticmethod
     def make_key(*parts: Any) -> str:
@@ -268,16 +303,20 @@ class CheckpointStore:
         line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
         with self._lock:
             with self.path.open("a+b") as f:
-                # A stopped run may leave a complete or partial record without a newline.
-                if f.seek(0, io.SEEK_END):
-                    f.seek(-1, io.SEEK_END)
-                    if f.read(1) != b"\n":
-                        line = b"\n" + line
-                f.write(line)
+                with _file_lock(f, exclusive=True):
+                    # A stopped run may leave a complete or partial record without a newline.
+                    if f.seek(0, io.SEEK_END):
+                        f.seek(-1, io.SEEK_END)
+                        if f.read(1) != b"\n":
+                            line = b"\n" + line
+                    f.seek(0, io.SEEK_END)
+                    f.write(line)
+                    f.flush()
             self._cache[key] = entry
 
     def __len__(self) -> int:
-        return len(self._cache)
+        with self._lock:
+            return len(self._cache)
 
 
 class BaseOfflineEvaluator(ABC):
