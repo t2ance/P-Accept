@@ -1,8 +1,8 @@
 {
   "version": "1.0",
   "generated_at": "2026-12-22T08:42:43+00:00",
-  "total_conferences": 40,
-  "total_papers": 74437,
+  "total_conferences": 41,
+  "total_papers": 83438,
   "presets": [
     {
       "key": "aaai_2025",
@@ -655,6 +655,24 @@
       "filename": "neurips_2025.json.gz",
       "size_bytes": 397175,
       "sha256": "4295727dc482885b0a0263a56c60307b27dff0384ef0463da703f2102842d59f"
+    },
+    {
+      "key": "neurips_2026",
+      "venue": "NeurIPS",
+      "slug": "neurips",
+      "year": 2026,
+      "domain": "Machine Learning",
+      "count": 9001,
+      "direct_pdf_count": 9001,
+      "tiers": {
+        "oral": 133,
+        "poster": 8534,
+        "spotlight": 334
+      },
+      "source": "https://neurips.cc/static/virtual/data/neurips-2026-orals-posters.json",
+      "filename": "neurips_2026.json.gz",
+      "size_bytes": 494002,
+      "sha256": "cbee9a5854a1ce04745e57a6bdb91932a835cc02cf37de136bdaee21709fd1c9"
     },
     {
       "key": "osdi_2025",

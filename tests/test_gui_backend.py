@@ -384,9 +384,9 @@ def test_catalog_config_presets_models_examples_benchmarks(gui_env: dict[str, An
 
     status, presets = client.get_json("/api/presets")
     assert status == 200
-    assert presets["total_conferences"] == 40
-    assert presets["total_papers"] == 74437
-    assert len(presets["presets"]) == 40
+    assert presets["total_conferences"] == 41
+    assert presets["total_papers"] == 83438
+    assert len(presets["presets"]) == 41
 
     status, iclr = client.get_json("/api/presets?venue=ICLR")
     assert status == 200
