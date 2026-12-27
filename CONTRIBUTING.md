@@ -14,7 +14,15 @@ To avoid wasted effort on misaligned architectural or statistical changes, pleas
   2. Why existing protocol guards, blinding checks, or weights miss it;
   3. The falsifiable validation experiment or deterministic test criterion you propose adding.
   Wait for maintainer discussion/acceptance before opening the PR.
-- **New Venue Configs & Preset Catalog Updates**: Proposals to add conferences to `configs/venues.yaml` or extend `data/presets/` should start with an Issue specifying the authoritative source for historical acceptance rates ($\pi_v$), committee review-noise parameters ($v_v, m_v$) if known, and metadata provenance (see [`DATA_SOURCES.md`](DATA_SOURCES.md) and [`scripts/build_preset_catalog.py`](scripts/build_preset_catalog.py)).
+- **New Venue Configs & Preset Catalog Updates**: Proposals to add conferences to `configs/venues.yaml` or extend `data/presets/` should start with an Issue specifying the authoritative source for historical acceptance rates ($\pi_v$), committee review-noise parameters ($v_v, m_v$) if known, and metadata provenance (see [`DATA_SOURCES.md`](DATA_SOURCES.md) and [`scripts/build_preset_catalog.py`](scripts/build_preset_catalog.py)). Running that script, or anything under `experiments/`, needs the optional extra: `uv pip install -e ".[dev,experiments]"`.
+
+### Mandatory GitHub Labels for Issues
+
+Every GitHub Issue **must** have at least one matching repository label assigned before submission—do not open unlabeled issues:
+
+- **Primary labels**: `bug` (defects, crashes, regressions), `enhancement` (features, protocol/calibration improvements, venue/preset additions), `documentation` (docs, `README`, or `SKILL.md` updates), `question` (usage/design questions), `accessibility` (GUI/report accessibility barriers).
+- **Web UI**: Select at least one matching label in the right-hand **Labels** sidebar before clicking **Create**. Contributors without GitHub triage permissions who cannot attach labels directly must state the intended label (e.g., `Requested label: bug`) at the top of the issue body so maintainers can apply it immediately.
+- **GitHub CLI (`gh`)**: Verify existing labels with `gh label list` and always pass `-l <label>` (e.g., `gh issue create -l bug ...`).
 
 ---
 

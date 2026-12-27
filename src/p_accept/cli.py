@@ -1691,6 +1691,27 @@ def _run_multi_year_cohorts(
     )
 
 
+def _check_report_output(output: Path, source: Path) -> None:
+    """Reject aliases of an input, including symlinks and hard links."""
+    target = output.resolve()
+    if target.is_file() and source.is_file() and target.samefile(source):
+        raise ValueError(f"Report output {output} would overwrite {source}. Choose a different --out path.")
+
+
+def _evaluation_output_paths(args: argparse.Namespace, cand_path: Path) -> tuple[Path, Path, Path | None]:
+    """Use the same set of report paths for preflight and writing."""
+    out = Path(getattr(args, "out", None) or f"{cand_path.stem}_p_accept_report.pdf")
+    md_out = out.with_suffix(".md") if out.suffix.lower() in {".pdf", ".json"} else out
+    json_out = md_out.with_suffix(".json")
+    pdf_out = None
+    if not getattr(args, "no_pdf", False):
+        pdf_out = out if out.suffix.lower() == ".pdf" else md_out.with_suffix(".pdf")
+    for path in (md_out, json_out, pdf_out):
+        if path is not None:
+            _check_report_output(path, cand_path)
+    return md_out, json_out, pdf_out
+
+
 def cmd_evaluate(args: argparse.Namespace) -> int:
     try:
         args = _resolve_reference_args(args)
@@ -1769,6 +1790,12 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     eff_permutations = _resolve_permutations(args, token_mode)
 
     cand_path = Path(args.candidate)
+    try:
+        md_out, _, _ = _evaluation_output_paths(args, cand_path)
+    except ValueError as exc:
+        progress.emit_stage("preflight", "failed", str(exc))
+        print(exc, file=sys.stderr)
+        return 2
     cand = _load_candidate(cand_path)
     ref_selection = getattr(args, "ref_selection", "topic_matched")
     prior_yr = int(getattr(args, "ref_year", None) or ((args.year - 1) if args.year else 2025))
@@ -1907,11 +1934,10 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         total=len(refs),
         unit="peers",
     )
-    out_raw = Path(args.out) if args.out else Path(f"./{cand_path.stem}_p_accept_report.pdf")
     subagent_dir = (
         Path(args.subagent_dir)
         if getattr(args, "subagent_dir", None)
-        else (out_raw.parent / ".p_accept_subagent")
+        else (md_out.parent / ".p_accept_subagent")
     )
 
     primary_spec, primary_reason = resolve_evaluator_spec(getattr(args, "model", "auto"))
@@ -2249,11 +2275,12 @@ def _write_evaluation_outputs(
     payload: dict[str, Any],
 ) -> int:
     """Write Markdown, JSON, and optional Dashboard PDF outputs for an evaluation result."""
-    out_raw = Path(args.out) if args.out else Path(f"./{cand_path.stem}_p_accept_report.pdf")
-    out_raw.parent.mkdir(parents=True, exist_ok=True)
-    md_out = out_raw.with_suffix(".md") if out_raw.suffix.lower() in {".pdf", ".json"} else out_raw
-    json_out = md_out.with_suffix(".json")
-    pdf_out = out_raw if out_raw.suffix.lower() == ".pdf" else md_out.with_suffix(".pdf")
+    try:
+        md_out, json_out, pdf_out = _evaluation_output_paths(args, cand_path)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    md_out.parent.mkdir(parents=True, exist_ok=True)
 
     ref_venue = getattr(args, "ref_venue", None) or args.venue
     payload["ref_venue"] = ref_venue
@@ -2270,15 +2297,17 @@ def _write_evaluation_outputs(
             "proxies. Official award and presentation designations are pending.\n"
         )
 
+    pdf_lang = str(getattr(args, "lang", "en") or "en")
     md_out.write_text(report_md, encoding="utf-8")
+    # Signal PDF rendering before report.json appears so awaiting_host watchers do not finalize early.
+    if pdf_out is not None:
+        progress.emit_stage("pdf_render", "running", f"Rendering dashboard PDF ({pdf_lang})")
     json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     saved_msg = f"Saved report to {md_out} and JSON to {json_out}"
-    if not getattr(args, "no_pdf", False):
+    if pdf_out is not None:
         from p_accept.pdf_report import render_report_pdf
 
-        pdf_lang = str(getattr(args, "lang", "en") or "en")
-        progress.emit_stage("pdf_render", "running", f"Rendering dashboard PDF ({pdf_lang})")
         engine = render_report_pdf(payload, pdf_out, lang=pdf_lang)
         saved_msg += f" and PDF ({engine}, {pdf_lang}) to {pdf_out}"
         progress.emit_stage("pdf_render", "completed", f"Rendered PDF ({engine}, {pdf_lang})")
@@ -2550,6 +2579,18 @@ def cmd_render_pdf(args: argparse.Namespace) -> int:
     if args.title:
         payload["candidate_title"] = args.title
     out_pdf = Path(args.out) if args.out else in_path.with_suffix(".pdf")
+    try:
+        _check_report_output(out_pdf, in_path)
+        candidate = payload.get("candidate")
+        if isinstance(candidate, str) and candidate:
+            source = Path(candidate)
+            _check_report_output(out_pdf, source)
+            # A same-named file in the working directory must not mask the archived manuscript.
+            if not source.is_absolute():
+                _check_report_output(out_pdf, in_path.parent / source)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     engine = render_report_pdf(payload, out_pdf, engine=args.engine, lang=args.lang)
     print(f"Rendered editorial PDF ({engine}, {args.lang}) -> {out_pdf} ({out_pdf.stat().st_size / 1024:.1f} KB)")
     return 0

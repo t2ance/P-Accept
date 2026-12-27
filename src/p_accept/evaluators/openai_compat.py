@@ -10,14 +10,62 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
+import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from openai import OpenAI
+from openai import (
+    AuthenticationError,
+    NotFoundError,
+    OpenAI,
+    PermissionDeniedError,
+    RateLimitError,
+)
 
-from p_accept.evaluators.base import BaseOfflineEvaluator, EvalResponse, extract_json_object
+from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore, EvalResponse, extract_json_object
+
+REASONING_MIN_OUTPUT_TOKENS = 4096
+MAX_RETRY_OUTPUT_TOKENS = 16384
+
+_REASONING_MODEL_RE = re.compile(
+    r"(?:^|[/:_-])(?:o[134](?:$|[-._:])|r1(?:$|[-._:])|gpt-5|gemini-2\.5|gemini-3|deepseek-reasoner|qwq)",
+    re.IGNORECASE,
+)
+_FIXED_TEMPERATURE_MODEL_RE = re.compile(
+    r"(?:^|[/:_-])(?:o[134](?:$|[-._:])|r1(?:$|[-._:])|gpt-5)",
+    re.IGNORECASE,
+)
+
+
+def _is_reasoning_model(model: str) -> bool:
+    """Return True for reasoning/thinking models that spend output tokens before replying."""
+    return bool(_REASONING_MODEL_RE.search(model))
+
+
+def _rejects_custom_temperature(model: str) -> bool:
+    """Return True for models that reject non-default temperature values."""
+    return bool(_FIXED_TEMPERATURE_MODEL_RE.search(model))
+
+
+def _retry_delay_s(attempt: int, exc: Exception) -> float:
+    """Compute bounded retry backoff, honoring numeric Retry-After headers on 429s."""
+    sleep_s = min(2.0 ** (attempt + 1), 15.0)
+    if isinstance(exc, RateLimitError):
+        headers = getattr(getattr(exc, "response", None), "headers", None)
+        if headers is not None:
+            raw = headers.get("retry-after") or headers.get("Retry-After")
+            if raw is not None:
+                try:
+                    parsed = float(raw)
+                except (TypeError, ValueError):
+                    parsed = None
+                if parsed is not None and math.isfinite(parsed):
+                    return min(max(parsed, sleep_s), 15.0)
+    return sleep_s
 
 PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "openrouter": {
@@ -107,6 +155,8 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
         self.timeout = timeout
         self.reasoning_effort = reasoning_effort
         self.use_response_format = use_response_format
+        self._state_lock = threading.Lock()
+        self._send_reasoning = True
 
         cfg = PROVIDER_DEFAULTS.get(provider, {})
         resolved_base = base_url or cfg.get("base_url")
@@ -123,12 +173,24 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
         if provider == "openrouter":
             default_headers["X-Title"] = "P-Accept Offline Evaluator"
 
+        # Disable SDK-level retries so complete_json is the single owner of retry attempts.
         self._client = OpenAI(
             api_key=resolved_key,
             base_url=resolved_base,
             timeout=timeout,
+            max_retries=0,
             default_headers=default_headers or None,
         )
+        # Keep default-provider checkpoints usable while separating custom deployments of the same model.
+        url = self._client.base_url
+        # raw_path supplies the implicit root slash without decoding escaped paths or changing the query.
+        endpoint = str(url.copy_with(raw_path=url.raw_path))
+        options: list[str] = []
+        if endpoint.removesuffix("/") != cfg.get("base_url", "").removesuffix("/"):
+            options.append(CheckpointStore.make_key("endpoint", endpoint))
+        if reasoning_effort is not None:
+            options.append(CheckpointStore.make_key("reasoning", reasoning_effort))
+        self.cache_options: tuple[str, ...] = tuple(options)
 
     def complete_json(
         self,
@@ -143,9 +205,19 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
     ) -> EvalResponse:
         last_err: Exception | None = None
         valid_imgs = [Path(p) for p in (image_paths or []) if Path(p).exists()]
-        send_images = bool(valid_imgs and self.supports_vision)
+        is_reasoning = _is_reasoning_model(self.model) or self.reasoning_effort is not None
+        effective_max_tokens = (
+            max(max_tokens, REASONING_MIN_OUTPUT_TOKENS) if is_reasoning else max_tokens
+        )
         for attempt in range(retries):
             t0 = time.perf_counter()
+            finish_reason: str | None = None
+            with self._state_lock:
+                use_response_format = self.use_response_format
+                supports_vision = self.supports_vision
+                send_reasoning = self._send_reasoning
+            send_images = bool(valid_imgs and supports_vision)
+            sent_reasoning = False
             try:
                 if send_images and valid_imgs:
                     user_content: str | list[dict[str, Any]] = [
@@ -174,36 +246,42 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                     ],
                 }
                 # Some reasoning models reject non-default temperature; only pass temperature if compatible
-                if not any(tag in self.model.lower() for tag in ("o1", "o3", "o4", "r1", "gpt-5")):
+                if not _rejects_custom_temperature(self.model):
                     kwargs["temperature"] = temperature
 
-                if self.use_response_format:
+                if use_response_format:
                     kwargs["response_format"] = {"type": "json_object"}
 
                 extra_body: dict[str, Any] = {}
                 if self.provider == "openai":
                     # api.openai.com deprecates max_tokens and o-series models reject it. Sent via extra_body
                     # because older openai SDKs allowed by pyproject (>=1.30) have no max_completion_tokens keyword.
-                    extra_body["max_completion_tokens"] = max_tokens
+                    extra_body["max_completion_tokens"] = effective_max_tokens
                 else:
-                    kwargs["max_tokens"] = max_tokens
+                    kwargs["max_tokens"] = effective_max_tokens
                 if self.provider == "openrouter":
                     # Explicitly disable any OpenRouter web-search plugins
                     extra_body["plugins"] = []
-                    if self.reasoning_effort is not None:
-                        extra_body["reasoning"] = {"effort": self.reasoning_effort}
-                    elif "gemini-3" in self.model.lower():
-                        # Minimal reasoning avoids thinking-token truncation while staying fast & crisp
-                        extra_body["reasoning"] = {"effort": "minimal"}
-                    elif "gpt-5" in self.model.lower():
-                        extra_body["reasoning"] = {"effort": "low"}
+                    if send_reasoning:
+                        if self.reasoning_effort is not None:
+                            extra_body["reasoning"] = {"effort": self.reasoning_effort}
+                            sent_reasoning = True
+                        elif "gemini-3" in self.model.lower():
+                            # Minimal reasoning avoids thinking-token truncation while staying fast & crisp
+                            extra_body["reasoning"] = {"effort": "minimal"}
+                            sent_reasoning = True
+                        elif "gpt-5" in self.model.lower():
+                            extra_body["reasoning"] = {"effort": "low"}
+                            sent_reasoning = True
 
                 if extra_body:
                     kwargs["extra_body"] = extra_body
 
                 resp = self._client.chat.completions.create(**kwargs)
                 latency = time.perf_counter() - t0
-                msg = resp.choices[0].message
+                choice = resp.choices[0]
+                finish_reason = getattr(choice, "finish_reason", None)
+                msg = choice.message
                 raw_text = msg.content or ""
                 usage = resp.usage
                 pt = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -221,22 +299,30 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                     offline_verified=True,
                     metadata={"vision_used": bool(send_images and valid_imgs)},
                 )
+            except (AuthenticationError, PermissionDeniedError, NotFoundError):
+                raise
             except Exception as exc:
                 last_err = exc
+                if isinstance(exc, ValueError) and finish_reason == "length":
+                    effective_max_tokens = max(
+                        effective_max_tokens,
+                        min(effective_max_tokens * 2, MAX_RETRY_OUTPUT_TOKENS),
+                    )
                 # extract_json_object raises ValueError quoting the model reply; only API errors drive the fallbacks
                 err_str = "" if isinstance(exc, ValueError) else str(exc).lower()
-                # If response_format caused a 400 on a provider/model, fall back cleanly on next retry
-                if "response_format" in err_str or "json_object" in err_str:
-                    self.use_response_format = False
-                if send_images and any(
-                    tok in err_str for tok in ("image", "vision", "multimodal", "content type")
-                ):
-                    send_images = False
-                    self.supports_vision = False
-                if "reasoning" in err_str and attempt == 0:
-                    self.reasoning_effort = None
-                sleep_s = min(2.0 ** (attempt + 1), 15.0)
-                time.sleep(sleep_s)
+                if err_str:
+                    with self._state_lock:
+                        # If response_format caused a 400 on a provider/model, fall back cleanly on next retry
+                        if "response_format" in err_str or "json_object" in err_str:
+                            self.use_response_format = False
+                        if send_images and any(
+                            tok in err_str for tok in ("image", "vision", "multimodal", "content type")
+                        ):
+                            self.supports_vision = False
+                        if sent_reasoning and "reasoning" in err_str:
+                            self._send_reasoning = False
+                if attempt + 1 < retries:
+                    time.sleep(_retry_delay_s(attempt, exc))
 
         raise RuntimeError(
             f"Offline evaluator ({self.provider}/{self.model}) failed after {retries} attempts: {last_err}"

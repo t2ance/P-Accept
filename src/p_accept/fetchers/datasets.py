@@ -6,6 +6,7 @@ import ast
 import hashlib
 import http.client
 import json
+import logging
 import random
 import re
 import urllib.parse
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pymupdf
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from p_accept.blind import RawPaper, blind_pdf_file
@@ -41,6 +43,10 @@ from p_accept.presets import (
     title_tokens,
     write_peer_provenance,
 )
+
+_LOG = logging.getLogger(__name__)
+# PyMuPDF can raise RuntimeError on any page and ValueError for a locked document.
+_PDF_READ_ERRORS = (OSError, RuntimeError, ValueError)
 
 
 def normalize_iclr_decision(decision_str: str) -> tuple[int | None, str]:
@@ -522,33 +528,36 @@ def iter_local_pdfs(
         chosen_pdfs = all_pdfs
     elif strategy == "topic_matched" and candidate_text.strip():
         # Fast Page-0 + abstract scan to select the closest same-field papers without blinding all 400 PDFs
-        import pymupdf
-
+        readable: list[Path] = []
         snippets: list[str] = []
         for p in all_pdfs:
             try:
                 with pymupdf.open(str(p)) as doc:
                     snip = doc[0].get_text("text")[:2500] if len(doc) else ""
-            except (OSError, RuntimeError, ValueError):
-                snip = ""
+            except _PDF_READ_ERRORS as exc:
+                _LOG.warning("Skipping unreadable reference PDF %s: %s", p.name, exc)
+                continue
+            readable.append(p)
             title = provenance.get(p.name, {}).get("title") or ""
             snippets.append(f"{title} {snip}".strip())
+        if not readable:
+            return
         try:
             vec = TfidfVectorizer(max_features=5000, stop_words="english")
             mat = vec.fit_transform([candidate_text[:4000]] + snippets)
             sims = (mat[0] @ mat[1:].T).toarray().ravel()
         except ValueError:  # Empty TF-IDF vocabulary
-            sims = np.zeros(len(all_pdfs))
+            sims = np.zeros(len(readable))
 
         # Keep the shortlist independent of filenames, even for identical cover pages.
         counts = Counter(snippets)
 
         def topic_key(i: int) -> tuple[int, float, str, bytes]:
-            path, text = all_pdfs[i], snippets[i]
+            path, text = readable[i], snippets[i]
             digest = hashlib.sha256(path.read_bytes()).digest() if counts[text] > 1 else b""
             return preferences[path], -sims[i], text, digest
 
-        chosen_pdfs = [all_pdfs[i] for i in sorted(range(len(all_pdfs)), key=topic_key)]
+        chosen_pdfs = [readable[i] for i in sorted(range(len(readable)), key=topic_key)]
     else:
         rng = random.Random(seed)
         # Keep the original seeded sample, then provide unused files as replacements.
@@ -574,7 +583,11 @@ def iter_local_pdfs(
     else:
         chosen_pdfs.sort(key=preferences.__getitem__)
     for p in chosen_pdfs:
-        rp = blind_pdf_file(p, paper_id=p.stem, venue=venue, year=year, label="reference")
+        try:
+            rp = blind_pdf_file(p, paper_id=p.stem, venue=venue, year=year, label="reference")
+        except _PDF_READ_ERRORS as exc:
+            _LOG.warning("Skipping unreadable reference PDF %s: %s", p.name, exc)
+            continue
         prov_entry = provenance.get(p.name, {})
         if isinstance(prov_entry, dict):
             if prov_entry.get("tier"):

@@ -7,7 +7,9 @@ import json
 import httpx
 import pytest
 
+from p_accept.dossier import extract_dossier
 from p_accept.evaluators import create_evaluator, openai_compat
+from p_accept.evaluators.base import CheckpointStore
 from p_accept.evaluators.openai_compat import PROVIDER_DEFAULTS
 
 
@@ -21,6 +23,11 @@ def sent(monkeypatch, tmp_path):
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        content = json.dumps({
+            "research_area": request.url.host,
+            "fatal_flaw_severity": "minor",
+            "champion_strength": "solid",
+        })
         return httpx.Response(
             200,
             json={
@@ -28,7 +35,7 @@ def sent(monkeypatch, tmp_path):
                 "object": "chat.completion",
                 "created": 0,
                 "model": "m",
-                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": '{"ok": 1}'}}],
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             },
         )
@@ -67,7 +74,7 @@ def test_custom_provider_with_base_url_still_works(sent, monkeypatch, how):
         ev = create_evaluator("vllm:qwen2.5-72b")
     else:
         ev = create_evaluator("vllm:qwen2.5-72b", base_url=url)
-    assert ev.complete_json("s", "u", retries=1).parsed == {"ok": 1}
+    assert ev.complete_json("s", "u", retries=1).parsed["research_area"] == "127.0.0.1"
     assert str(sent[0].url) == f"{url}/chat/completions"
     assert sent[0].headers["authorization"] == "Bearer sk-local"
 
@@ -77,3 +84,53 @@ def test_known_providers_keep_their_base_url(sent, monkeypatch, provider):
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
     ev = create_evaluator(f"{provider}:m", api_key="k")
     assert str(ev._client.base_url).rstrip("/") == PROVIDER_DEFAULTS[provider]["base_url"].rstrip("/")
+    assert CheckpointStore.evaluator_key_parts(ev) == (provider, "m")
+    custom = create_evaluator(f"{provider}:m", api_key="k", base_url="https://local.invalid/v1")
+    assert CheckpointStore.evaluator_key_parts(custom) != (provider, "m")
+
+
+def test_checkpoint_distinguishes_endpoints_for_the_same_model(sent, monkeypatch):
+    first = "http://127.0.0.1:8000/v1"
+    second = "http://127.0.0.1:8001/v1"
+    monkeypatch.setenv("OPENAI_BASE_URL", first)
+    ev = create_evaluator("vllm:m", api_key="k")
+    monkeypatch.setenv("OPENAI_BASE_URL", second)
+    other = create_evaluator("vllm:m", api_key="k")
+    same = create_evaluator("vllm:m", api_key="rotated", base_url=first + "/")
+    distinct_path = create_evaluator("vllm:m", api_key="k", base_url=first + "//")
+    parts = CheckpointStore.evaluator_key_parts(ev)
+    assert first not in repr(parts)
+    assert parts != CheckpointStore.evaluator_key_parts(other)
+    assert parts != CheckpointStore.evaluator_key_parts(distinct_path)
+    assert parts == CheckpointStore.evaluator_key_parts(same)
+    assert sent == []
+
+
+def test_checkpoint_preserves_a_slash_in_the_endpoint_query(sent):
+    url = "https://local.invalid/v1?target=one"
+    first = create_evaluator("vllm:m", api_key="k", base_url=url)
+    second = create_evaluator("vllm:m", api_key="k", base_url=url + "/")
+    assert CheckpointStore.evaluator_key_parts(first) != CheckpointStore.evaluator_key_parts(second)
+
+
+def test_checkpoint_normalizes_only_the_root_slash(sent):
+    def parts(suffix):
+        ev = create_evaluator("vllm:m", api_key="k", base_url="https://local.invalid" + suffix)
+        return CheckpointStore.evaluator_key_parts(ev)
+
+    assert parts("") == parts("/") != parts("//")
+    assert parts("?target=one") == parts("/?target=one")
+    assert parts("?target=one") != parts("?target=two")
+    assert parts("/a%2Fb") != parts("/a/b")
+
+
+def test_dossier_checkpoint_reopens_across_endpoints(sent, tmp_path):
+    path = tmp_path / "checkpoint.jsonl"
+    results = []
+    for url in ("https://a.invalid", "https://b.invalid", "https://b.invalid/"):
+        ev = create_evaluator("vllm:m", api_key="k", base_url=url)
+        dossier = extract_dossier("paper", "Synthetic paper", ev, checkpoint=CheckpointStore(path), strict=False)
+        results.append(dossier.dossier["research_area"])
+
+    assert results == ["a.invalid", "b.invalid", "b.invalid"]
+    assert [request.url.host for request in sent] == ["a.invalid", "b.invalid"]

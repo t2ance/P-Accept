@@ -266,6 +266,56 @@ def test_stage1_refills_after_self_matches_duplicates_and_short_pdfs(tmp_path):
     assert all(p.pages == 6 and not p.paper_id.startswith("copy_") for p in pool.peer_audits)
 
 
+@pytest.mark.parametrize("large_pool", [False, True])
+def test_stage1_skips_unreadable_pdfs_and_keeps_valid_peers(tmp_path, large_pool, caplog):
+    draft, refs, provenance = _make_10_peer_pool(tmp_path)
+    (refs / "empty.pdf").touch()
+    (refs / "truncated.pdf").write_bytes(b"%PDF-1.7\ntruncated")
+    with pymupdf.open() as doc:
+        doc.new_page()
+        doc.save(refs / "locked.pdf", encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="owner", user_pw="user")
+    if large_pool:
+        # Above K + 5 the cover scan and tie-breaking run before full extraction.
+        for i in range(3):
+            (refs / f"missing_{i}.pdf").symlink_to(refs / "deleted.pdf")
+
+    pool = cli._load_stage1_pool(
+        cli._load_candidate(draft), refs, venue="ICLR", k=10,
+        ref_selection="topic_matched", seed=42, auto_fetched=False,
+    )
+    assert {Path(peer.source_path).name for peer in pool.peer_audits} == set(provenance)
+    assert not pool.low_relevance
+    for name in ("empty.pdf", "truncated.pdf", "locked.pdf"):
+        assert name in caplog.text
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_reference_runtime_error_after_readable_cover(tmp_path, monkeypatch, caplog, limit):
+    # Rank the failing PDF first with a cover scan (limit=1) or by filename (limit=2).
+    broken = _make_pdf(tmp_path / "broken.pdf", "Sparse attention kernels")
+    _make_pdf(tmp_path / "valid.pdf", "Memory management")
+    get_text = pymupdf.Page.get_text
+
+    def read_page(page, *args, **kwargs):
+        if page.number == 1 and Path(page.parent.name) == broken:
+            raise RuntimeError("failed to decode page 2")
+        return get_text(page, *args, **kwargs)
+
+    monkeypatch.setattr(pymupdf.Page, "get_text", read_page)
+    peers = load_local_pdf_dir(tmp_path, limit=limit, candidate_text="Sparse attention kernels")
+    assert [peer.paper_id for peer in peers] == ["valid"]
+    assert "broken.pdf: failed to decode page 2" in caplog.text
+
+
+def test_unreadable_peer_still_counts_as_a_shortfall(tmp_path, monkeypatch, capsys):
+    draft, refs, _ = _make_10_peer_pool(tmp_path)
+    (refs / "peer_00.pdf").write_bytes(b"")
+    monkeypatch.setattr(cli, "suggest_same_field_papers", lambda *args, **kwargs: [])
+
+    assert main(["evaluate", "--candidate", str(draft), "--refs-dir", str(refs), "--venue", "ICLR"]) == 2
+    assert "Only 9/10 unique valid" in capsys.readouterr().err
+
+
 def test_stage1_replaces_self_match_detected_only_in_final_audit(tmp_path, monkeypatch):
     # Refitting TF-IDF on 10 rather than 15 peers moves this revision across
     # the existing 0.96 self-match cutoff. Keep a spare for that second check.

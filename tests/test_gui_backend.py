@@ -1157,3 +1157,258 @@ def test_keepalive_post_cancel_and_overlength_page_check(gui_env: dict[str, Any]
         assert b2["state"] == "cancelled"
     finally:
         conn.close()
+
+
+def _patch_evaluate_popen(monkeypatch: pytest.MonkeyPatch, script_path: Path) -> None:
+    real_popen = subprocess.Popen
+
+    def _patched_popen(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "p_accept.cli" in cmd and "evaluate" in cmd:
+            cmd = [sys.executable, str(script_path), *cmd[cmd.index("evaluate") + 1 :]]
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _patched_popen)
+
+
+def _start_minimal_job(client: _GuiClient, cand_id: str) -> str:
+    status, created = client.post_json(
+        "/api/jobs",
+        {
+            "candidate_id": cand_id,
+            "venue": "ICLR",
+            "year": 2027,
+            "token_mode": "save",
+            "model": "claude-cli:opus",
+        },
+    )
+    assert status == 202
+    return created["job_id"]
+
+
+def test_watcher_waits_for_delayed_pdf_and_exit_0(
+    gui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #164 (a): report.json written before slow PDF must not drop pdf_id."""
+    client: _GuiClient = gui_env["client"]
+    tmp_path: Path = gui_env["tmp_path"]
+    _, cfg = client.get_json("/api/config")
+    cand_id = cfg["prefill"]["candidate_id"]
+
+    fake_cli = tmp_path / "fake_cli_delayed_pdf.py"
+    fake_cli.write_text(
+        f"""
+import json, pathlib, sys, time
+args = sys.argv[1:]
+out_path = pathlib.Path(args[args.index("--out") + 1])
+out_json = out_path.with_suffix(".json")
+out_pdf = out_path.with_suffix(".pdf")
+out_json.parent.mkdir(parents=True, exist_ok=True)
+out_json.write_text(pathlib.Path({str(EXAMPLE_CLM)!r}).read_text(encoding="utf-8"), encoding="utf-8")
+time.sleep(1.2)
+out_pdf.write_bytes(b"%PDF-1.4\\n% delayed pdf fixture\\n%%EOF\\n")
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    _patch_evaluate_popen(monkeypatch, fake_cli)
+
+    job_id = _start_minimal_job(client, cand_id)
+    done = _wait_for_job_state(client, job_id, {"succeeded", "failed"}, timeout_s=10.0)
+    assert done["state"] == "succeeded", f"expected succeeded, got {done}"
+    pdf_id = done["artifacts"].get("pdf_id")
+    assert pdf_id, f"expected non-null pdf_id, got artifacts={done['artifacts']}"
+    p_status, p_hdrs, p_bytes = client.request("GET", f"/api/files/{pdf_id}/content")
+    assert p_status == 200
+    assert "application/pdf" in p_hdrs.get("content-type", "")
+    assert p_bytes.startswith(b"%PDF-")
+
+
+def test_watcher_does_not_mark_success_when_pdf_render_crashes(
+    gui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #164 (b): subprocess writing report.json then exiting 1 must end failed."""
+    client: _GuiClient = gui_env["client"]
+    tmp_path: Path = gui_env["tmp_path"]
+    _, cfg = client.get_json("/api/config")
+    cand_id = cfg["prefill"]["candidate_id"]
+
+    fake_cli = tmp_path / "fake_cli_crash_after_json.py"
+    fake_cli.write_text(
+        f"""
+import pathlib, sys, time
+args = sys.argv[1:]
+out_path = pathlib.Path(args[args.index("--out") + 1])
+out_json = out_path.with_suffix(".json")
+out_json.parent.mkdir(parents=True, exist_ok=True)
+out_json.write_text(pathlib.Path({str(EXAMPLE_CLM)!r}).read_text(encoding="utf-8"), encoding="utf-8")
+time.sleep(1.0)
+print("Simulated render_report_pdf() crash", file=sys.stderr, flush=True)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    _patch_evaluate_popen(monkeypatch, fake_cli)
+
+    job_id = _start_minimal_job(client, cand_id)
+    done = _wait_for_job_state(client, job_id, {"succeeded", "failed"}, timeout_s=10.0)
+    assert done["state"] == "failed", f"expected failed after exit 1, got {done}"
+
+
+def test_awaiting_host_waits_while_pdf_render_running(
+    gui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #164 (c): awaiting_host watcher holds until PDF + artifact event arrive."""
+    client: _GuiClient = gui_env["client"]
+    workspace: Path = gui_env["workspace"]
+    tmp_path: Path = gui_env["tmp_path"]
+    _, cfg = client.get_json("/api/config")
+    cand_id = cfg["prefill"]["candidate_id"]
+
+    fake_host = tmp_path / "fake_cli_host_pdf.py"
+    fake_host.write_text("import sys; sys.exit(3)\n", encoding="utf-8")
+    _patch_evaluate_popen(monkeypatch, fake_host)
+
+    status, created = client.post_json(
+        "/api/jobs",
+        {
+            "candidate_id": cand_id,
+            "venue": "ICLR",
+            "year": 2027,
+            "token_mode": "save",
+            "model": "host-subagent",
+        },
+    )
+    assert status == 202
+    job_id = created["job_id"]
+    _wait_for_job_state(client, job_id, {"awaiting_host"}, timeout_s=10.0)
+
+    job_dir = workspace / "jobs" / job_id
+    progress_file = job_dir / "progress.jsonl"
+    with progress_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"v": 1, "stage": "pdf_render", "state": "running", "kind": "stage"}) + "\n")
+    (job_dir / "report.json").write_text(EXAMPLE_CLM.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Wait longer than watcher settle window (1.5s) to prove pdf_render: running holds finalization.
+    time.sleep(2.1)
+    _, still_waiting = client.get_json(f"/api/jobs/{job_id}")
+    assert still_waiting["state"] == "awaiting_host", f"finalized too early: {still_waiting}"
+
+    (job_dir / "report.pdf").write_bytes(b"%PDF-1.4\n% host pdf fixture\n%%EOF\n")
+    with progress_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"v": 1, "stage": "pdf_render", "state": "completed", "kind": "artifact"}) + "\n")
+
+    done = _wait_for_job_state(client, job_id, {"succeeded", "failed"}, timeout_s=10.0)
+    assert done["state"] == "succeeded", f"expected succeeded, got {done}"
+    assert done["artifacts"].get("pdf_id"), f"missing pdf_id: {done['artifacts']}"
+
+
+def test_write_evaluation_outputs_emits_pdf_running_before_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #164: cli._write_evaluation_outputs signals pdf_render: running before writing JSON."""
+    import argparse
+    from p_accept import cli
+
+    observed: list[tuple[str, str, bool]] = []
+    out_pdf = tmp_path / "report.pdf"
+    json_out = out_pdf.with_suffix(".json")
+
+    def _fake_emit_stage(stage: str, state: str, message: str = "", **kwargs: Any) -> None:
+        observed.append((stage, state, json_out.exists()))
+
+    monkeypatch.setattr(cli.progress, "emit_stage", _fake_emit_stage)
+    monkeypatch.setattr("p_accept.pdf_report.render_report_pdf", lambda payload, dest, lang="en": (
+        dest.write_bytes(b"%PDF-1.4\n%%EOF\n"),
+        "fake",
+    )[1])
+
+    args = argparse.Namespace(out=str(out_pdf), venue="ICLR", ref_venue="ICLR", year=2027, no_pdf=False, lang="en")
+    rc = cli._write_evaluation_outputs(
+        args=args,
+        cand_path=tmp_path / "cand.pdf",
+        report_md="# Report\n",
+        payload={"ref_year": 2026},
+    )
+    assert rc == 0
+    assert observed[0] == ("pdf_render", "running", False)
+    assert observed[1] == ("pdf_render", "completed", True)
+    assert observed[2] == ("pdf_render", "completed", True)
+    assert out_pdf.is_file() and json_out.is_file() and out_pdf.with_suffix(".md").is_file()
+
+
+def _make_stub_job_manager(tmp_path: Path, *, cache_hits: int = 0):
+    from p_accept.gui.events import EventBroker
+    from p_accept.gui.jobs import JobManager
+    from p_accept.progress import STAGE_IDS
+
+    broker = EventBroker(max_history=50)
+    mgr = JobManager(workspace=tmp_path, files=None, preflight=None, reports=None, broker=broker)  # type: ignore[arg-type]
+    job_id = "job_sse_enrich"
+    with mgr._lock:
+        mgr._jobs[job_id] = {
+            "job_id": job_id,
+            "state": "running",
+            "request": {"venue": "ICLR"},
+            "eval_args": [],
+            "paths": {},
+            "created_at": "2026-12-27T00:00:00Z",
+            "started_at": "2026-12-27T00:00:00Z",
+            "started_mono": time.monotonic(),
+            "finished_at": None,
+            "stages": {
+                sid: {"id": sid, "state": "pending", "completed": None, "total": None, "unit": None, "message": ""}
+                for sid in STAGE_IDS
+            },
+            "current_stage": "preflight",
+            "cache_hits": cache_hits,
+            "logs": [],
+            "error": None,
+            "handoff": None,
+            "report_id": None,
+            "artifacts": {},
+            "montage_ids": [],
+            "saw_sidecar": False,
+        }
+    return mgr, broker, job_id
+
+
+def test_handle_progress_event_publishes_progress_pct_and_cache_hits(tmp_path: Path) -> None:
+    from p_accept.progress import STAGE_IDS
+
+    mgr, broker, job_id = _make_stub_job_manager(tmp_path, cache_hits=3)
+    raw_ev = {"kind": "stage", "stage": "preflight", "state": "completed", "message": "ok"}
+
+    mgr._handle_progress_event(job_id, raw_ev)
+    assert "progress_pct" not in raw_ev
+    assert "cache_hits" not in raw_ev
+
+    events, _ = broker.history(job_id, since_seq=0)
+    assert len(events) == 1
+    assert events[0]["progress_pct"] == round(100.0 * 1 / len(STAGE_IDS), 1)
+    assert events[0]["cache_hits"] == 3
+
+    mgr._handle_progress_event(job_id, {"kind": "stage", "stage": "peers", "state": "skipped"})
+    events, _ = broker.history(job_id, since_seq=0)
+    assert len(events) == 2
+    assert events[1]["progress_pct"] == round(100.0 * 2 / len(STAGE_IDS), 1)
+    assert events[1]["cache_hits"] == 3
+
+
+def test_handle_cache_count_publishes_cache_hits_and_progress_pct(tmp_path: Path) -> None:
+    from p_accept.progress import STAGE_IDS
+
+    mgr, broker, job_id = _make_stub_job_manager(tmp_path, cache_hits=0)
+    for sid, st in (("preflight", "completed"), ("peers", "completed"), ("blinding", "skipped")):
+        mgr._handle_progress_event(job_id, {"kind": "stage", "stage": sid, "state": st})
+
+    mgr._handle_cache_count(job_id, 7)
+    mgr._handle_cache_count("job_missing", 9)
+
+    events, _ = broker.history(job_id, since_seq=0)
+    cache_ev = events[-1]
+    assert cache_ev["kind"] == "stage"
+    assert cache_ev["cache_hits"] == 7
+    assert cache_ev["progress_pct"] == round(100.0 * 3 / len(STAGE_IDS), 1)
+    assert mgr.get_job(job_id)["cache_hits"] == 7
+    missing_events, _ = broker.history("job_missing", since_seq=0)
+    assert missing_events == []

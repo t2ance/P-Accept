@@ -574,3 +574,25 @@ def test_multiline_title_without_metadata_does_not_mask_interior_diagram_labels(
     # "Token Pruning" (2nd title line) MUST remain visible (dark ink), while "Alice Zhang" is masked white
     assert float(arr[int(306 * sy) : int(325 * sy), int(238 * sx) : int(340 * sx)].min()) < 100.0
     assert float(arr[int(341 * sy) : int(360 * sy), int(238 * sx) : int(330 * sx)].mean()) > 235.0
+
+
+@pytest.mark.parametrize(
+    "isbn_snippet",
+    [
+        "In this long line of technical text " + "explaining memory banking behavior " * 10
+        + "ACM ISBN 979-8-4007-1234-5/24/06 appears inline without breaking the sentence.",
+        "Technical discussion mentioning ACM\nISBN 979-8-4007-1234-5 wrapped across a newline boundary.",
+    ],
+)
+def test_acm_isbn_long_line_and_wrapped_newline_are_sanitized(isbn_snippet: str) -> None:
+    raw = RawPaper(
+        paper_id="SYN-ISBN",
+        title="Memory Banking Efficiency Analysis",
+        raw_text=f"Abstract\nWe evaluate banking.\n\n1 Introduction\n{isbn_snippet}\n\n2 Evaluation\nThroughput improves.\n",
+    )
+    bp = blind_paper(raw, "Paper_01", include_title=False, strict=True)
+    passed, findings = audit_blinding(bp.blind_text)
+    assert bp.audit_passed
+    assert passed, f"Unexpected audit findings: {findings}"
+    assert "979-8-4007-1234-5" not in bp.blind_text
+    assert "Throughput improves." in bp.blind_text

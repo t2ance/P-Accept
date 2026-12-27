@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable
 
 STAGE_NAME_MAP: dict[str, str] = {
@@ -34,18 +35,26 @@ class JobWatcher:
         on_event: Callable[[dict[str, Any]], None],
         on_cache_count: Callable[[int], None],
         on_report_ready: Callable[[Path], None],
+        can_finalize_report: Callable[[], bool] | None = None,
+        report_settle_s: float = 1.5,
     ) -> None:
         self._paths = job_paths
         self._on_event = on_event
         self._on_cache_count = on_cache_count
         self._on_report_ready = on_report_ready
+        self._can_finalize_report = can_finalize_report
+        self._report_settle_s = max(0.0, float(report_settle_s))
         self._stop = threading.Event()
+        self._progress_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._progress_offset = 0
         self._progress_partial = ""
         self._last_task_sig: tuple[str, int, int] | None = None
         self._last_cache_count = -1
         self._report_notified = False
+        self._pdf_render_running = False
+        self._artifact_ready = False
+        self._report_first_seen_mono: float | None = None
         self._idle_ticks = 0
 
     def start(self) -> None:
@@ -62,6 +71,10 @@ class JobWatcher:
 
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    def flush_progress(self) -> bool:
+        """Drain any unread progress.jsonl lines safely under the progress lock."""
+        return self._tail_progress_jsonl()
 
     def poll_once(self) -> bool:
         """Run one reconciliation pass; returns True if new activity was observed."""
@@ -92,39 +105,56 @@ class JobWatcher:
 
     def _tail_progress_jsonl(self) -> bool:
         path = self._paths["progress_file"]
-        if not path.is_file():
-            return False
-        size = path.stat().st_size
-        if size < self._progress_offset:
-            self._progress_offset = 0
-            self._progress_partial = ""
-        if size == self._progress_offset:
-            return False
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            fh.seek(self._progress_offset)
-            chunk = fh.read()
-            self._progress_offset = fh.tell()
-        if not chunk:
-            return False
-        combined = self._progress_partial + chunk
-        lines = combined.splitlines(keepends=True)
-        if lines and not lines[-1].endswith("\n"):
-            self._progress_partial = lines.pop()
-        else:
-            self._progress_partial = ""
-        emitted = False
-        for line in lines:
-            raw = line.strip()
-            if not raw:
-                continue
-            try:
-                ev = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(ev, dict):
-                self._on_event(ev)
-                emitted = True
-        return emitted
+        events: list[dict[str, Any]] = []
+        with self._progress_lock:
+            if not path.is_file():
+                return False
+            size = path.stat().st_size
+            if size < self._progress_offset:
+                self._progress_offset = 0
+                self._progress_partial = ""
+            if size == self._progress_offset:
+                return False
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(self._progress_offset)
+                chunk = fh.read()
+                self._progress_offset = fh.tell()
+            if not chunk:
+                return False
+            combined = self._progress_partial + chunk
+            lines = combined.splitlines(keepends=True)
+            if lines and not lines[-1].endswith("\n"):
+                self._progress_partial = lines.pop()
+            else:
+                self._progress_partial = ""
+            for line in lines:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    self._record_progress_state(ev)
+                    events.append(ev)
+        for ev in events:
+            self._on_event(ev)
+        return bool(events)
+
+    def _record_progress_state(self, ev: dict[str, Any]) -> None:
+        kind = str(ev.get("kind") or "")
+        stage = str(ev.get("stage") or "")
+        state = str(ev.get("state") or "")
+        if kind == "artifact":
+            self._artifact_ready = True
+            self._pdf_render_running = False
+        elif stage == "pdf_render":
+            if state == "running":
+                self._pdf_render_running = True
+            elif state in {"completed", "skipped"}:
+                self._pdf_render_running = False
+                self._artifact_ready = True
 
     def _check_subagent_staging(self) -> bool:
         sub_dir = self._paths["subagent_dir"]
@@ -178,15 +208,35 @@ class JobWatcher:
     def _check_report_ready(self) -> bool:
         if self._report_notified:
             return False
+        if self._can_finalize_report is not None and not self._can_finalize_report():
+            return False
         report_json = self._paths["report_json"]
         if not report_json.is_file() or report_json.stat().st_size == 0:
+            self._report_first_seen_mono = None
             return False
         try:
             data = json.loads(report_json.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            self._report_first_seen_mono = None
             return False
         if not isinstance(data, dict) or not ("calibration" in data or "protocol_audit" in data):
+            self._report_first_seen_mono = None
             return False
+        with self._progress_lock:
+            pdf_render_running = self._pdf_render_running
+            artifact_ready = self._artifact_ready
+        if pdf_render_running and not artifact_ready:
+            return False
+        if not artifact_ready:
+            report_pdf = self._paths.get("report_pdf")
+            has_pdf = report_pdf is not None and report_pdf.is_file() and report_pdf.stat().st_size > 0
+            if not has_pdf:
+                now = time.monotonic()
+                if self._report_first_seen_mono is None:
+                    self._report_first_seen_mono = now
+                    return False
+                if now - self._report_first_seen_mono < self._report_settle_s:
+                    return False
         self._report_notified = True
         self._on_report_ready(report_json)
         return True

@@ -1349,6 +1349,7 @@ body.modal-open .viewer-body {
 .rich-doc .rich-h1 { font-size: var(--text-display-masthead); border-bottom: 1px solid var(--border-hairline); padding-bottom: 6px; }
 .rich-doc .rich-h2 { font-size: var(--text-lg); }
 .rich-doc .rich-h3, .rich-doc .rich-h4 { font-size: var(--text-base); font-weight: 700; }
+.rich-doc .rich-h5, .rich-doc .rich-h6 { font-size: var(--text-sm); font-weight: 700; }
 
 .rich-doc .rich-quote {
   margin: 10px 0;

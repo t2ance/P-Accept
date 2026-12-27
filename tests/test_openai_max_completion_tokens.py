@@ -11,7 +11,7 @@ from openai import OpenAI
 from p_accept.evaluators.openai_compat import OpenAICompatOfflineEvaluator
 
 
-def _request_body(provider: str, model: str) -> dict:
+def _request_body(provider: str, model: str, *, max_tokens: int = 777) -> dict:
     bodies = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -33,18 +33,24 @@ def _request_body(provider: str, model: str) -> dict:
     ev._client = OpenAI(
         api_key="test-key",
         base_url=str(ev._client.base_url),
+        max_retries=0,
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    assert ev.complete_json("sys", "usr", temperature=0.0, max_tokens=777).parsed == {"ok": 1}
+    assert ev.complete_json("sys", "usr", temperature=0.0, max_tokens=max_tokens).parsed == {"ok": 1}
     return bodies[0]
 
 
 @pytest.mark.parametrize("model", ["o3", "o4-mini", "gpt-5"])
 def test_openai_reasoning_models_get_max_completion_tokens_and_no_temperature(model):
     body = _request_body("openai", model)
-    assert body["max_completion_tokens"] == 777
+    assert body["max_completion_tokens"] == 4096
     assert "max_tokens" not in body
     assert "temperature" not in body
+
+    higher = _request_body("openai", model, max_tokens=5000)
+    assert higher["max_completion_tokens"] == 5000
+    assert "max_tokens" not in higher
+    assert "temperature" not in higher
 
 
 def test_openai_chat_model_keeps_temperature():

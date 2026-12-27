@@ -344,6 +344,8 @@ function normalizeAcademicMarkdown(raw) {
   return txt;
 }
 
+const HEADING_LINE_RE = /^#{1,6}\s+/;
+
 function isTableDivider(line) {
   return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line);
 }
@@ -408,7 +410,7 @@ export function renderRichText(container, rawText) {
     }
 
     // Headings
-    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    const hMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
     if (hMatch) {
       const lvl = hMatch[1].length;
       const tag = lvl === 1 ? "h3" : lvl === 2 ? "h4" : lvl === 3 ? "h5" : "h6";
@@ -431,7 +433,7 @@ export function renderRichText(container, rawText) {
       const headers = parseTableRow(trimmed);
       i += 2;
       const bodyRows = [];
-      while (i < lines.length && lines[i].trim().includes("|") && !lines[i].trim().startsWith("#")) {
+      while (i < lines.length && lines[i].trim().includes("|") && !HEADING_LINE_RE.test(lines[i].trim())) {
         bodyRows.push(parseTableRow(lines[i]));
         i += 1;
       }
@@ -498,7 +500,7 @@ export function renderRichText(container, rawText) {
     while (
       i < lines.length
       && lines[i].trim()
-      && !lines[i].trim().startsWith("#")
+      && !HEADING_LINE_RE.test(lines[i].trim())
       && !lines[i].trim().startsWith("```")
       && !lines[i].trim().startsWith("$$")
       && !lines[i].trim().startsWith("\\[")
@@ -508,6 +510,11 @@ export function renderRichText(container, rawText) {
       && !(lines[i].trim().includes("|") && i + 1 < lines.length && isTableDivider(lines[i + 1]))
     ) {
       pLines.push(lines[i].trim());
+      i += 1;
+    }
+    // Guarantee monotonic progress on lines starting with block sigils not claimed above.
+    if (pLines.length === 0) {
+      pLines.push(trimmed);
       i += 1;
     }
     const p = mk("p", "rich-p");
