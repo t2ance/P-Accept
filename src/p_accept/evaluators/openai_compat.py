@@ -13,23 +13,207 @@ import json
 import math
 import os
 import re
+import sys
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
 from openai import (
     AuthenticationError,
+    BadRequestError,
     NotFoundError,
     OpenAI,
     PermissionDeniedError,
     RateLimitError,
+    Timeout as OpenAITimeout,
+    UnprocessableEntityError,
 )
 
 from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore, EvalResponse, extract_json_object
 
 REASONING_MIN_OUTPUT_TOKENS = 4096
 MAX_RETRY_OUTPUT_TOKENS = 16384
+RAW_REPLY_DUMP_THRESHOLD_CHARS = 12000
+
+
+class ShimQuiesceError(BaseException):
+    """Unconfirmed shim cancellation abort.
+
+    Inherits from BaseException so neither retry loops (`openai_compat.complete_json`)
+    nor retrieval fallbacks (`presets.search_preset_peers`) swallow it into blind retries
+    or silent lexical degradation.
+    """
+
+
+def _is_loopback_url(url: str | None) -> bool:
+    if not url:
+        return False
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _build_client_timeout(
+    *,
+    provider: str,
+    resolved_base: str | None,
+    timeout: float,
+    env_timeout: str,
+) -> float | OpenAITimeout:
+    """Resolve client HTTP timeout: decoupled read=None for shim/loopback, validated overrides otherwise."""
+    if env_timeout:
+        low = env_timeout.lower()
+        if low in ("none", "0", "0.0"):
+            return OpenAITimeout(connect=30.0, write=120.0, pool=60.0, read=None)
+        try:
+            parsed = float(env_timeout)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid P_ACCEPT_OPENAI_TIMEOUT={env_timeout!r}: expected positive finite seconds, '0', or 'none'."
+            ) from exc
+        if not math.isfinite(parsed) or parsed < 0:
+            raise ValueError(
+                f"Invalid P_ACCEPT_OPENAI_TIMEOUT={env_timeout!r}: must be finite and >= 0 (use '0' or 'none' for unbounded read)."
+            )
+        if parsed == 0:
+            return OpenAITimeout(connect=30.0, write=120.0, pool=60.0, read=None)
+        return OpenAITimeout(
+            connect=min(30.0, parsed),
+            write=min(120.0, parsed),
+            pool=min(60.0, parsed),
+            read=parsed,
+        )
+
+    eff_base = resolved_base or os.environ.get("OPENAI_BASE_URL")
+    if provider == "shim" or _is_loopback_url(eff_base):
+        return OpenAITimeout(connect=30.0, write=120.0, pool=60.0, read=None)
+
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError(f"Invalid timeout={timeout!r}: must be finite and >= 0.")
+    if timeout == 0:
+        return OpenAITimeout(connect=30.0, write=120.0, pool=60.0, read=None)
+    return timeout
+
+
+def _control_origin(base_url: str) -> str:
+    s = base_url.rstrip("/")
+    if s.endswith("/v1"):
+        return s[:-3]
+    return s
+
+
+def _release_shim_attempt(
+    base_url: str,
+    api_key: str,
+    attempt_user: str,
+    *,
+    timeout_s: float = 30.0,
+) -> tuple[bool, bool, str]:
+    """Send terminal cancellation to llm-shim over a fresh control connection."""
+    url = f"{_control_origin(base_url)}/v1/attempts/release"
+    payload = json.dumps({"user": attempt_user, "terminal": True}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "Connection": "close",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body_bytes = resp.read()
+            status = getattr(resp, "status", 200)
+        body = json.loads(body_bytes.decode("utf-8", errors="replace"))
+        quiesced = body.get("quiesced") is True
+        return status == 200, quiesced, f"http={status} quiesced={quiesced}"
+    except Exception as exc:
+        return False, False, f"{type(exc).__name__}: {exc}"
+
+
+def _is_unsupported_param_error(exc: Exception) -> bool:
+    """Return True only for client-side 400/422 errors indicating an unsupported parameter or modality."""
+    if isinstance(exc, (BadRequestError, UnprocessableEntityError)):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        resp = getattr(exc, "response", None)
+        status = getattr(resp, "status_code", None)
+    return status in (400, 422)
+
+
+def resolve_shim_cache_identity(provider: str, *, fallback_endpoint: str = "") -> str:
+    """Resolve canonical cache identity so supervised `LLM_SHIM_CACHE_IDENTITY` is never erased by overrides."""
+    supervised = (os.environ.get("LLM_SHIM_CACHE_IDENTITY") or "").strip() if provider == "shim" else ""
+    override = (os.environ.get("P_ACCEPT_CACHE_ENDPOINT") or "").strip()
+    if supervised and override:
+        return f"{supervised}|override={override}"
+    if supervised:
+        return supervised
+    if override:
+        return override
+    return fallback_endpoint.strip()
+
+
+def _save_raw_reply_diagnostic(
+    dump_dir: Path,
+    *,
+    model: str,
+    reason: str,
+    raw_text: str,
+    attempt_user: str | None,
+) -> None:
+    """Atomically write oversized or unparseable raw replies (0700 dir, 0600 file) without triggering retries."""
+    tmp_path: str | None = None
+    try:
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(dump_dir, 0o700)
+        fname = f"raw_{int(time.time())}_{uuid.uuid4().hex[:8]}.json"
+        target = dump_dir / fname
+        payload = {
+            "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "model": model,
+            "reason": reason,
+            "attempt_user": attempt_user,
+            "raw_chars": len(raw_text),
+            "raw_text": raw_text,
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        fd, tmp_path = tempfile.mkstemp(dir=str(dump_dir), prefix=f".{fname}.", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except OSError as exc:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        print(
+            f"[p-accept] warning: failed to save raw reply diagnostic in {dump_dir}: {exc}",
+            file=sys.stderr,
+        )
 
 _REASONING_MODEL_RE = re.compile(
     r"(?:^|[/:_-])(?:o[134](?:$|[-._:])|r1(?:$|[-._:])|gpt-5|gemini-2\.5|gemini-3|deepseek-reasoner|qwq)",
@@ -150,15 +334,38 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
             raise ValueError(
                 f"Refusing model '{model}': ':online' web-search suffix violates strict offline isolation!"
             )
+        supervised_shim_url = (os.environ.get("LLM_SHIM_URL") or "").strip()
+        if supervised_shim_url or provider == "shim":
+            if (os.environ.get("LLM_SHIM_LIVE_WEB_SEARCH") or "").strip().lower() in ("1", "true", "yes"):
+                raise ValueError(
+                    "Refusing llm-shim with live web search enabled (LLM_SHIM_LIVE_WEB_SEARCH=1): "
+                    "violates strict offline isolation!"
+                )
         self.provider = provider
         self.model = model
-        self.timeout = timeout
         self.reasoning_effort = reasoning_effort
         self.use_response_format = use_response_format
         self._state_lock = threading.Lock()
         self._send_reasoning = True
+        env_mt_floor = os.environ.get("P_ACCEPT_OPENAI_MAX_TOKENS_FLOOR", "").strip()
+        if env_mt_floor:
+            mt_val = int(env_mt_floor)
+            if mt_val < 0:
+                raise ValueError(f"P_ACCEPT_OPENAI_MAX_TOKENS_FLOOR must be >= 0 (got {mt_val}).")
+            self._max_tokens_floor = mt_val
+        else:
+            self._max_tokens_floor = 0
+        raw_dir = (os.environ.get("P_ACCEPT_RAW_REPLY_DIR") or "").strip()
+        self._raw_reply_dir: Path | None = Path(raw_dir) if raw_dir else None
 
         cfg = PROVIDER_DEFAULTS.get(provider, {})
+        if supervised_shim_url and provider != "shim":
+            eff_target = (base_url or cfg.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "").strip()
+            if base_url is None or _control_origin(eff_target) == _control_origin(supervised_shim_url):
+                raise ValueError(
+                    f"Refusing provider '{provider}' inside a supervised `llm-shim run` environment; "
+                    f"use 'shim:{model}' so cache identity and attempt cancellation fencing remain enforced."
+                )
         resolved_base = base_url or cfg.get("base_url")
         # The OpenAI client falls back to api.openai.com, so an unknown prefix needs an explicit endpoint.
         if not resolved_base and not os.environ.get("OPENAI_BASE_URL"):
@@ -167,7 +374,15 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                 f"(codex, claude, host, {', '.join(PROVIDER_DEFAULTS)}), or set OPENAI_BASE_URL "
                 "(or pass base_url) to an OpenAI-compatible endpoint for a custom provider."
             )
+        env_timeout = os.environ.get("P_ACCEPT_OPENAI_TIMEOUT", "").strip()
+        self.timeout = _build_client_timeout(
+            provider=provider,
+            resolved_base=resolved_base,
+            timeout=timeout,
+            env_timeout=env_timeout,
+        )
         resolved_key = _resolve_api_key(provider, api_key)
+        self._api_key = resolved_key
 
         default_headers: dict[str, str] = {}
         if provider == "openrouter":
@@ -177,7 +392,7 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
         self._client = OpenAI(
             api_key=resolved_key,
             base_url=resolved_base,
-            timeout=timeout,
+            timeout=self.timeout,
             max_retries=0,
             default_headers=default_headers or None,
         )
@@ -185,8 +400,11 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
         url = self._client.base_url
         # raw_path supplies the implicit root slash without decoding escaped paths or changing the query.
         endpoint = str(url.copy_with(raw_path=url.raw_path))
+        canonical_ep = resolve_shim_cache_identity(provider)
         options: list[str] = []
-        if endpoint.removesuffix("/") != cfg.get("base_url", "").removesuffix("/"):
+        if canonical_ep:
+            options.append(CheckpointStore.make_key("endpoint", canonical_ep))
+        elif endpoint.removesuffix("/") != cfg.get("base_url", "").removesuffix("/"):
             options.append(CheckpointStore.make_key("endpoint", endpoint))
         if reasoning_effort is not None:
             options.append(CheckpointStore.make_key("reasoning", reasoning_effort))
@@ -212,6 +430,8 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
         for attempt in range(retries):
             t0 = time.perf_counter()
             finish_reason: str | None = None
+            http_completed = False
+            attempt_user: str | None = f"p-accept-{uuid.uuid4().hex[:16]}" if self.provider == "shim" else None
             with self._state_lock:
                 use_response_format = self.use_response_format
                 supports_vision = self.supports_vision
@@ -245,6 +465,8 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                         {"role": "user", "content": user_content},
                     ],
                 }
+                if attempt_user is not None:
+                    kwargs["user"] = attempt_user
                 # Some reasoning models reject non-default temperature; only pass temperature if compatible
                 if not _rejects_custom_temperature(self.model):
                     kwargs["temperature"] = temperature
@@ -252,13 +474,14 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                 if use_response_format:
                     kwargs["response_format"] = {"type": "json_object"}
 
+                eff_max_tokens = max(effective_max_tokens, self._max_tokens_floor) if self._max_tokens_floor > 0 else effective_max_tokens
                 extra_body: dict[str, Any] = {}
                 if self.provider == "openai":
                     # api.openai.com deprecates max_tokens and o-series models reject it. Sent via extra_body
                     # because older openai SDKs allowed by pyproject (>=1.30) have no max_completion_tokens keyword.
-                    extra_body["max_completion_tokens"] = effective_max_tokens
+                    extra_body["max_completion_tokens"] = eff_max_tokens
                 else:
-                    kwargs["max_tokens"] = effective_max_tokens
+                    kwargs["max_tokens"] = eff_max_tokens
                 if self.provider == "openrouter":
                     # Explicitly disable any OpenRouter web-search plugins
                     extra_body["plugins"] = []
@@ -278,6 +501,7 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                     kwargs["extra_body"] = extra_body
 
                 resp = self._client.chat.completions.create(**kwargs)
+                http_completed = True
                 latency = time.perf_counter() - t0
                 choice = resp.choices[0]
                 finish_reason = getattr(choice, "finish_reason", None)
@@ -287,7 +511,27 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                 pt = int(getattr(usage, "prompt_tokens", 0) or 0)
                 ct = int(getattr(usage, "completion_tokens", 0) or 0)
 
-                parsed = extract_json_object(raw_text)
+                if self._raw_reply_dir is not None and len(raw_text) >= RAW_REPLY_DUMP_THRESHOLD_CHARS:
+                    _save_raw_reply_diagnostic(
+                        self._raw_reply_dir,
+                        model=self.model,
+                        reason="oversized_reply",
+                        raw_text=raw_text,
+                        attempt_user=attempt_user,
+                    )
+
+                try:
+                    parsed = extract_json_object(raw_text)
+                except ValueError:
+                    if self._raw_reply_dir is not None:
+                        _save_raw_reply_diagnostic(
+                            self._raw_reply_dir,
+                            model=self.model,
+                            reason="json_parse_error",
+                            raw_text=raw_text,
+                            attempt_user=attempt_user,
+                        )
+                    raise
                 return EvalResponse(
                     model=self.model,
                     provider=self.provider,
@@ -303,16 +547,27 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                 raise
             except Exception as exc:
                 last_err = exc
+                if self.provider == "shim" and attempt_user is not None and not http_completed:
+                    ok, quiesced, detail = _release_shim_attempt(
+                        str(self._client.base_url),
+                        self._api_key,
+                        attempt_user,
+                    )
+                    if not (ok and quiesced):
+                        raise ShimQuiesceError(
+                            f"Unconfirmed cancellation on shim attempt {attempt_user} "
+                            f"({detail}); prior error: {exc}"
+                        ) from exc
                 if isinstance(exc, ValueError) and finish_reason == "length":
                     effective_max_tokens = max(
                         effective_max_tokens,
                         min(effective_max_tokens * 2, MAX_RETRY_OUTPUT_TOKENS),
                     )
-                # extract_json_object raises ValueError quoting the model reply; only API errors drive the fallbacks
-                err_str = "" if isinstance(exc, ValueError) else str(exc).lower()
-                if err_str:
+                # Only client-side 400/422 unsupported-feature errors may degrade capabilities;
+                # never disable vision/response_format/reasoning on transient 5xx or transport errors.
+                if _is_unsupported_param_error(exc):
+                    err_str = str(exc).lower()
                     with self._state_lock:
-                        # If response_format caused a 400 on a provider/model, fall back cleanly on next retry
                         if "response_format" in err_str or "json_object" in err_str:
                             self.use_response_format = False
                         if send_images and any(

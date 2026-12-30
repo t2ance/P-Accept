@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
+
 from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore, EvalResponse
 from p_accept.evaluators.cli_adapters import ClaudeCLIOfflineEvaluator, CodexCLIOfflineEvaluator
 from p_accept.evaluators.discovery import probe_ollama_model, resolve_evaluator_spec
-from p_accept.evaluators.openai_compat import OpenAICompatOfflineEvaluator
+from p_accept.evaluators.openai_compat import OpenAICompatOfflineEvaluator, ShimQuiesceError
 from p_accept.evaluators.subagent import (
     EXIT_SUBAGENT_PENDING,
     HostSubagentOfflineEvaluator,
@@ -66,6 +68,11 @@ def create_evaluator(
     model = model.strip()
 
     if provider in ("codex", "codex-cli"):
+        if (os.environ.get("LLM_SHIM_URL") or "").strip():
+            raise ValueError(
+                f"Refusing bare '{provider}:' evaluator inside a supervised `llm-shim run` environment; "
+                f"use 'shim:{model}' so calls route through the metered shim."
+            )
         return CodexCLIOfflineEvaluator(model=model, reasoning_effort=reasoning_effort)
     if provider in ("claude", "claude-cli"):
         return ClaudeCLIOfflineEvaluator(model=model)
@@ -87,6 +94,7 @@ __all__ = [
     "CheckpointStore",
     "EvalResponse",
     "OpenAICompatOfflineEvaluator",
+    "ShimQuiesceError",
     "CodexCLIOfflineEvaluator",
     "ClaudeCLIOfflineEvaluator",
     "HostSubagentOfflineEvaluator",

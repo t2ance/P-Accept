@@ -98,6 +98,12 @@ def resolve_evaluator_spec(
     if low != "auto":
         return raw, "explicit model spec"
 
+    # 0. Supervised `llm-shim run` environment takes precedence over host markers, bare CLIs, and public keys.
+    shim_url = (eff_env.get("LLM_SHIM_URL") or "").strip()
+    shim_model = (eff_env.get("LLM_SHIM_MODEL") or "").strip()
+    if shim_url and shim_model:
+        return f"shim:{shim_model}", "supervised llm-shim environment detected"
+
     if host_model:
         return f"host:{host_model}", "host model selected by P_ACCEPT_HOST_MODEL"
     for marker in NON_CODEX_HOST_MARKERS:

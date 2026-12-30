@@ -387,6 +387,17 @@ def compute_4d_relevance_score(
     return round(max(1.0, min(5.0, total)), 4)
 
 
+def _assert_supervised_retrieval_model(rerank_model: str) -> None:
+    supervised_shim_url = (os.environ.get("LLM_SHIM_URL") or "").strip()
+    if supervised_shim_url:
+        rm_low = rerank_model.strip().lower()
+        if not rm_low.startswith(("shim:", "mock:")):
+            raise ValueError(
+                f"Refusing retrieval model '{rerank_model}' inside a supervised `llm-shim run` environment; "
+                "use 'shim:<model>' (or '--retrieval-model auto') so retrieval stays fenced and cache-scoped."
+            )
+
+
 def _semantic_rerank_papers(
     papers: list[dict],
     candidate_text: str,
@@ -401,20 +412,42 @@ def _semantic_rerank_papers(
     """Two-stage 4D semantic peer retrieval: LLM query+profile expansion + 4-dimension LLM reranking."""
     from p_accept.evaluators import create_evaluator
 
+    _assert_supervised_retrieval_model(rerank_model)
+
     tier_sig = ",".join(sorted(allowed_tiers)) if allowed_tiers else "all"
-    key_payload = json.dumps(
-        {
-            "v": _RETRIEVAL_CACHE_VERSION,
-            "model": rerank_model,
-            "venue": venue,
-            "year": ref_year,
-            "tiers": tier_sig,
-            "n_papers": len(papers),
-            "title": candidate_title.strip()[:300],
-            "text": candidate_text.strip()[:2500],
-        },
-        sort_keys=True,
-    )
+    want_size = max(int(top_k), 25)
+    catalog_hasher = hashlib.sha256()
+    for p in papers:
+        kw = p.get("keywords") or ""
+        if isinstance(kw, list):
+            kw = ", ".join(str(x) for x in kw)
+        catalog_hasher.update(
+            f"{p.get('id') or ''}|{p.get('tier') or ''}|{p.get('area') or ''}|{p.get('title') or ''}|{kw}\n".encode(
+                "utf-8", errors="replace"
+            )
+        )
+    key_obj: dict[str, Any] = {
+        "v": _RETRIEVAL_CACHE_VERSION,
+        "model": rerank_model,
+        "venue": venue,
+        "year": ref_year,
+        "tiers": tier_sig,
+        "want_size": want_size,
+        "n_papers": len(papers),
+        "catalog_sha": catalog_hasher.hexdigest()[:16],
+        "title": candidate_title.strip(),
+        "text": candidate_text.strip()[:3000],
+    }
+    if rerank_model.strip().lower().startswith("shim:"):
+        from p_accept.evaluators.openai_compat import resolve_shim_cache_identity
+
+        shim_id = resolve_shim_cache_identity(
+            "shim",
+            fallback_endpoint=os.environ.get("OPENAI_BASE_URL") or "",
+        )
+        if shim_id:
+            key_obj["cache_identity"] = shim_id
+    key_payload = json.dumps(key_obj, sort_keys=True)
     cache_key = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:24]
     cached = _read_retrieval_cache(cache_key)
 
@@ -640,6 +673,7 @@ def search_preset_peers(
     ranked_pool: list[tuple[dict, float]] = []
     seen_ids: set[str] = set()
     if rerank_model:
+        _assert_supervised_retrieval_model(rerank_model)
         try:
             semantic_ranked = _semantic_rerank_papers(
                 papers,
