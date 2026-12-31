@@ -3,19 +3,32 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 import threading
 from typing import Any
 
 import pymupdf
 
-from p_accept.blind import count_main_body_pages_from_pages
-from p_accept.cli import lookup_venue_page_limit
+from p_accept.blind import blind_pdf_file
+from p_accept.cli import resolve_evaluation_page_limit
 from p_accept.gui.contracts import GuiError
 
 MIN_WIDTH = 240
 MAX_WIDTH = 1600
 MAX_PIXELS = 4_200_000
+
+
+def main_body_page_count(path: Path) -> int:
+    """Reuse the CLI's geometry-aware count across registration, previews and launch."""
+    stat = path.stat()
+    return _cached_body_count(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+
+
+@lru_cache(maxsize=32)
+def _cached_body_count(path: Path, version: tuple[int, ...]) -> int:
+    # Cache only the count, never the manuscript text or the pool's mutable page limit.
+    return int(blind_pdf_file(path).metadata["main_body_pages"])
 
 
 class PdfService:
@@ -41,12 +54,9 @@ class PdfService:
                     if page_count > 0:
                         rect = doc[0].rect
                         width_pt, height_pt = round(float(rect.width), 2), round(float(rect.height), 2)
-                    page_texts = [doc[i].get_text("text") or "" for i in range(page_count)]
+                main_body = main_body_page_count(pdf_path)
             except (RuntimeError, ValueError, OSError) as exc:
-                raise GuiError(422, "PDF_INVALID", f"Unable to open PDF: {exc}") from exc
-        main_body = count_main_body_pages_from_pages(page_texts) if page_texts else 0
-        if main_body <= 0 and page_count > 0:
-            main_body = page_count
+                raise GuiError(422, "PDF_INVALID", f"Unable to extract manuscript text from {pdf_path.name}.") from exc
         return {
             "pages": page_count,
             "main_body_pages": int(main_body),
@@ -82,9 +92,13 @@ class PdfService:
         venue: str,
         year: int | None = None,
         main_page_limit: int | None = None,
+        refs_dir: Path | None = None,
+        ref_venue: str | None = None,
     ) -> dict[str, Any]:
         """Compare PDF main-body page count against the venue page-limit gate (`limit - 2`)."""
-        limit = main_page_limit if main_page_limit is not None else lookup_venue_page_limit(venue, year=year)
+        limit = resolve_evaluation_page_limit(
+            venue, year, main_page_limit=main_page_limit, refs_dir=refs_dir, ref_venue=ref_venue,
+        )
         if path.suffix.lower() != ".pdf":
             return {
                 "total_pages": None,
@@ -104,7 +118,7 @@ class PdfService:
                 "limit": None,
                 "will_reject": False,
                 "status": "no_limit",
-                "message": f"{total} total pages (~{main_body} main-body); no configured page limit for {venue}.",
+                "message": f"{total} total pages (~{main_body} main-body). No page limit applies to this evaluation.",
             }
         lim = int(limit)
         gate = lim - 2

@@ -564,6 +564,33 @@ def oral_references(
         if target_awards > 0:
             _fetch_awards_up_to(target_awards, include_sisters=False)
 
+        def _download_and_load(
+            batch_preset: dict,
+            batch_matches: list[dict],
+            allowed: frozenset[str],
+            count: int,
+        ) -> list[RawPaper]:
+            if count <= 0 or not batch_matches:
+                return []
+            dl_res = download_preset_peers(
+                batch_preset,
+                batch_matches,
+                k=count + 2,
+                cache_dir=directory,
+                max_attempts=max(12, len(batch_matches)),
+                timeout=15,
+                preserve_rank_order=True if rerank_model else None,
+            )
+            prov_now = read_peer_provenance(directory)
+            return _load_paths(
+                dl_res["pdf_paths"],
+                prov_now,
+                allowed,
+                allowed_years={int(year)},
+                allowed_venues={normalize_venue_name(str(batch_preset.get("venue") or venue))},
+                limit=count,
+            )
+
         # 2. Fill remaining slots:
         #    (a) same-field Oral peers (ICLR, NeurIPS, ...)
         #    (b) Spotlight fallback (ICML, CVPR, ...)
@@ -603,10 +630,17 @@ def oral_references(
                     _fetch_awards_up_to(expanded_quota, include_sisters=True)
                     target_awards = max(target_awards, len(award_refs))
                 need_other = max(0, k - len(award_refs))
+                # Re-filter after award expansion and load any matched target-venue Oral/Spotlight
+                # peers before sister-venue or main-track fallbacks can overwrite `matches`.
+                matches = [p for p in matches if _distinct(p)]
+                if need_other > 0 and preset is not None and matches:
+                    other_refs.extend(_download_and_load(preset, matches, used_tiers, need_other))
+                matches = []
                 # If still short, try nearest sister-venue Orals before falling back to main accepted peers
-                if need_other > 0:
+                if len(other_refs) < need_other:
                     for sis in SISTER_VENUES.get(norm_venue.lower(), ()):
-                        if len(other_refs) >= need_other:
+                        rem_sis = need_other - len(other_refs)
+                        if rem_sis <= 0:
                             break
                         s_preset, s_matches, s_tiers = search_oral_peers(
                             candidate, sis, ref_year=year, top_k=max(24, need_other * 3),
@@ -615,18 +649,7 @@ def oral_references(
                         )
                         s_matches = [p for p in s_matches if _distinct(p)]
                         if s_preset is not None and s_matches:
-                            s_res = download_preset_peers(
-                                s_preset, s_matches, k=need_other - len(other_refs) + 2,
-                                cache_dir=directory, max_attempts=max(12, len(s_matches)), timeout=15,
-                                preserve_rank_order=True if rerank_model else None,
-                            )
-                            prov_now = read_peer_provenance(directory)
-                            other_refs.extend(
-                                _load_paths(
-                                    s_res["pdf_paths"], prov_now, s_tiers,
-                                    allowed_years={int(year)}, allowed_venues={normalize_venue_name(sis)},
-                                )
-                            )
+                            other_refs.extend(_download_and_load(s_preset, s_matches, s_tiers, rem_sis))
                 need_other = max(0, k - len(award_refs))
                 # Main-track peers only top up a basket that already has a Best/Award or sister Oral peer;
                 # with none, the pool stays empty and Stage 2 reports `unavailable`.
@@ -644,24 +667,28 @@ def oral_references(
                     matches = [p for p in matches if _distinct(p)]
             if need_other > len(other_refs) and preset is not None and len(matches) >= (need_other - len(other_refs)):
                 rem = need_other - len(other_refs)
-                res = download_preset_peers(
-                    preset,
-                    matches,
-                    k=rem + 3,
-                    cache_dir=directory,
-                    max_attempts=max(24, rem * 3),
-                    timeout=15,
-                    preserve_rank_order=True if rerank_model else None,
-                )
-                prov_now = read_peer_provenance(directory)
-                other_refs.extend(
-                    _load_paths(
-                        res["pdf_paths"],
-                        prov_now,
-                        used_tiers,
-                        allowed_years={int(year)},
+                if other_refs:
+                    # Cap top-ups strictly to `rem` so closest_pool cannot evict higher-priority peers.
+                    other_refs.extend(_download_and_load(preset, matches, used_tiers, rem))
+                else:
+                    res = download_preset_peers(
+                        preset,
+                        matches,
+                        k=rem + 3,
+                        cache_dir=directory,
+                        max_attempts=max(24, rem * 3),
+                        timeout=15,
+                        preserve_rank_order=True if rerank_model else None,
                     )
-                )
+                    prov_now = read_peer_provenance(directory)
+                    other_refs.extend(
+                        _load_paths(
+                            res["pdf_paths"],
+                            prov_now,
+                            used_tiers,
+                            allowed_years={int(year)},
+                        )
+                    )
     else:
         paths = sorted(directory.glob("*.pdf")) if directory.is_dir() else []
         prov_local = read_peer_provenance(directory) if directory.is_dir() else {}
@@ -737,6 +764,11 @@ def oral_references(
     if award_refs and other_pool.valid_refs:
         combined.low_relevance = other_pool.low_relevance
         if not other_pool.low_relevance:
-            combined.issues = [iss for iss in combined.issues if "topic similarity" not in iss.lower()]
+            combined.issues = [
+                iss
+                for iss in combined.issues
+                if "topic similarity" not in iss.lower()
+                and "same-field relevance check" not in iss.lower()
+            ]
     cohort_tier, _, _ = cohort_tier_summary([r.label for r in combined.valid_refs])
     return combined, cohort_tier

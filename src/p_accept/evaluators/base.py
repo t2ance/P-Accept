@@ -22,6 +22,14 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
 
+class ResponseSchemaError(ValueError):
+    """Only the diagnostic may be logged or sent back to the evaluator."""
+
+    def __init__(self, diagnostic: str, detail: str = ""):
+        self.diagnostic = diagnostic
+        super().__init__(diagnostic + detail)
+
+
 @dataclass
 class EvalResponse:
     """Structured response returned by an offline LLM evaluator."""
@@ -314,9 +322,54 @@ class CheckpointStore:
                     f.flush()
             self._cache[key] = entry
 
+    def is_vision_unsupported(self, evaluator: BaseOfflineEvaluator) -> bool:
+        """Return True if a prior run recorded a runtime vision fallback for this evaluator."""
+        key = self.make_key("evaluator_vision_unsupported_v1", *self.evaluator_key_parts(evaluator))
+        rec = self.get(key)
+        return bool(isinstance(rec, dict) and rec.get("vision_unsupported") is True)
+
+    def mark_vision_unsupported(self, evaluator: BaseOfflineEvaluator) -> None:
+        """Idempotently persist that this evaluator rejected image inputs at runtime."""
+        key = self.make_key("evaluator_vision_unsupported_v1", *self.evaluator_key_parts(evaluator))
+        rec = self.get(key)
+        if isinstance(rec, dict) and rec.get("vision_unsupported") is True:
+            return
+        self.put(
+            key,
+            {
+                "vision_unsupported": True,
+                "provider": evaluator.provider,
+                "model": evaluator.model,
+            },
+        )
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._cache)
+
+
+def effective_vision_support(
+    evaluator: BaseOfflineEvaluator,
+    checkpoint: CheckpointStore | None = None,
+) -> bool:
+    """Check live and checkpointed vision support, latching False after a persisted fallback."""
+    lock = getattr(evaluator, "_state_lock", None)
+    if lock is not None:
+        with lock:
+            supported = bool(getattr(evaluator, "supports_vision", True))
+    else:
+        supported = bool(getattr(evaluator, "supports_vision", True))
+    if not supported:
+        return False
+    if checkpoint is not None and checkpoint.is_vision_unsupported(evaluator):
+        # Latch on the live instance so subsequent papers skip checkpoint lookups.
+        if lock is not None:
+            with lock:
+                evaluator.supports_vision = False
+        else:
+            evaluator.supports_vision = False
+        return False
+    return True
 
 
 class BaseOfflineEvaluator(ABC):

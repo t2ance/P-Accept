@@ -164,6 +164,40 @@ def extract_tasks_path(output_text: str) -> Path | None:
     return Path(match.group(1).strip())
 
 
+def _signal_process_group(proc: subprocess.Popen[str], sig: int) -> bool:
+    try:
+        os.killpg(os.getpgid(proc.pid), sig)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _terminate_process(proc: subprocess.Popen[str], *, timeout_s: float) -> None:
+    """Terminate and reap a subprocess (and its process group when supported)."""
+    if proc.poll() is not None:
+        return
+    use_pg = hasattr(os, "killpg") and hasattr(os, "getpgid") and hasattr(signal, "SIGKILL")
+    if use_pg:
+        if not _signal_process_group(proc, signal.SIGTERM):
+            return
+    else:
+        try:
+            proc.terminate()
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        if use_pg:
+            _signal_process_group(proc, signal.SIGKILL)
+        else:
+            try:
+                proc.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        proc.wait()
+
+
 class SubprocessRunner:
     """Runs `p-accept evaluate` in an isolated session with bounded log capture & clean cancel."""
 
@@ -187,6 +221,9 @@ class SubprocessRunner:
 
     def start(self, *, cwd: Path | None = None) -> None:
         """Spawn the CLI subprocess and begin streaming its combined output."""
+        with self._lock:
+            if self._cancelled:
+                return
         env = dict(os.environ)
         env[PROGRESS_ENV_VAR] = str(self._progress_file)
         env["PYTHONUNBUFFERED"] = "1"
@@ -199,36 +236,31 @@ class SubprocessRunner:
             self._cmd,
             cwd=str(cwd or Path.cwd()),
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
-            start_new_session=True,
+            start_new_session=(os.name != "nt"),
             shell=False,
         )
         with self._lock:
             self._proc = proc
+            already_cancelled = self._cancelled
+        if already_cancelled:
+            _terminate_process(proc, timeout_s=5.0)
+            return
         self._thread = threading.Thread(target=self._pump, args=(proc,), daemon=True)
         self._thread.start()
 
     def cancel(self, *, timeout_s: float = 5.0) -> None:
-        """Send SIGTERM to process group, then escalate to SIGKILL after timeout."""
+        """Terminate and reap the subprocess (and its process group when supported)."""
         with self._lock:
             self._cancelled = True
             proc = self._proc
-        if proc is None or proc.poll() is not None:
+        if proc is None:
             return
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            return
-        try:
-            proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                return
+        _terminate_process(proc, timeout_s=timeout_s)
 
     @property
     def cancelled(self) -> bool:

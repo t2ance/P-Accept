@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 from pathlib import Path
@@ -335,13 +336,7 @@ def test_auto_fetch_venue_references_mocked_and_cli_defaults(tmp_path, monkeypat
     short_pdf = _make_pdf_bytes(2)
     full_pdf = _make_pdf_bytes(8)
 
-    class _FakeResp:
-        def __init__(self, payload: bytes) -> None:
-            self._payload = payload
-
-        def read(self) -> bytes:
-            return self._payload
-
+    class _FakeResp(io.BytesIO):
         def __enter__(self):
             return self
 

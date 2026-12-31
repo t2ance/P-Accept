@@ -54,6 +54,7 @@ const state = {
 
   candidate: null, // file record
   pageCheckResult: null,
+  pageCheckSeq: 0,
   blindPreview: null,
   peersResult: null,
   peersOralOnly: false,
@@ -504,7 +505,7 @@ function selectReferencePool(mode, presetKey = "") {
   } else if (mode === "preset") {
     state.form.otherPresetKey = "";
   }
-  state.preflight = null;
+  runPageCheck();
   if (mode !== "local") state.peersResult = null;
   renderConfigure();
   if (mode !== "local") renderViewer();
@@ -798,13 +799,13 @@ async function loadInitialData() {
   if (config.prefill) {
     if (config.prefill.venue) state.form.venue = config.prefill.venue;
     if (config.prefill.year) state.form.year = config.prefill.year;
-    if (config.prefill.candidate_id) {
-      state.candidate = await api.getFileMeta(config.prefill.candidate_id);
-      runPageCheck();
-    }
     if (config.prefill.refs_id) {
       state.refMode = "local";
       state.uploadedRefPool = { refs_id: config.prefill.refs_id, pool_id: config.prefill.refs_id, pdf_count: "?" };
+    }
+    if (config.prefill.candidate_id) {
+      state.candidate = await api.getFileMeta(config.prefill.candidate_id);
+      runPageCheck();
     }
     if (config.prefill.report_id) {
       await openReport(config.prefill.report_id);
@@ -813,6 +814,7 @@ async function loadInitialData() {
   const jobs = Array.isArray(jobsResp) ? jobsResp : (jobsResp.jobs || []);
   const latestActive = jobs.find((j) => j.state === "running" || j.state === "queued" || j.state === "awaiting_host");
   if (latestActive) attachToJob(latestActive.job_id);
+  else if (jobs[0]?.can_resume) attachToJob(jobs[0].job_id);
 
   renderSampleButtons();
   refreshVenueMeta();
@@ -854,18 +856,20 @@ async function registerCandidatePath(rawPath) {
 }
 
 async function runPageCheck() {
+  const seq = ++state.pageCheckSeq;
+  state.preflight = null;
+  state.pageCheckResult = null;
   if (!state.candidate) return;
+  const { candidate_id, venue, year, refs_id, ref_venue, ref_year, main_page_limit } = buildEvalRequest();
+  let result;
   try {
-    state.pageCheckResult = await api.pageCheck(state.candidate.id, {
-      venue: activeVenueName(),
-      year: state.form.year ? Number(state.form.year) : null,
-      main_page_limit: state.form.mainPageLimit !== "" ? Number(state.form.mainPageLimit) : null,
-    });
-    renderConfigure();
+    result = await api.pageCheck(candidate_id, { venue, year, refs_id, ref_venue, ref_year, main_page_limit });
   } catch (err) {
-    state.pageCheckResult = { status: "error", message: err.message };
-    renderConfigure();
+    result = { status: "error", message: err.message };
   }
+  if (seq !== state.pageCheckSeq) return;
+  state.pageCheckResult = result;
+  renderConfigure();
 }
 
 async function runBlindPreview() {
@@ -924,20 +928,30 @@ async function runPeerPreview() {
   }
 }
 
+function preflightNotice(result) {
+  if (!result.compliant || result.requires_weak_override) return { tone: "warn", text: t("preflightWarn") };
+  if (result.page_check?.will_reject) return { tone: "error", text: t("preflightPageReject") };
+  return { tone: "ok", text: t("preflightOk") };
+}
+
 async function runPreflight() {
   if (!state.candidate) {
     showToast(t("noFileSelected"), "error");
     return null;
   }
   if (state.busy.preflight) return null;
+  const seq = state.pageCheckSeq;
   state.busy.preflight = true;
   renderConfigure();
   try {
     const result = await api.preflightCheck(buildEvalRequest());
+    if (seq !== state.pageCheckSeq) return null;
+    ++state.pageCheckSeq; // A fresh preflight supersedes outstanding previews.
+    state.pageCheckResult = result.page_check;
     setDisconnected(false);
     state.preflight = result;
-    const ok = result.compliant && !result.requires_weak_override;
-    showToast(ok ? t("preflightOk") : t("preflightWarn"), ok ? "ok" : "");
+    const notice = preflightNotice(result);
+    showToast(notice.text, notice.tone);
     return result;
   } catch (err) {
     handleActionError(err);
@@ -959,11 +973,13 @@ async function handleStartClick() {
   await launchEvaluation(buildEvalRequest());
 }
 
-async function launchEvaluation(req) {
+async function launchEvaluation(req, resumeId = null) {
+  if (state.busy.start) return;
   state.busy.start = true;
   renderConfigure();
+  if (resumeId) renderLive();
   try {
-    const created = await api.startJob(req);
+    const created = resumeId ? await api.resumeJob(resumeId) : await api.startJob(req);
     setDisconnected(false);
     await attachToJob(created.job_id);
     setView("live");
@@ -972,6 +988,7 @@ async function launchEvaluation(req) {
   } finally {
     state.busy.start = false;
     renderConfigure();
+    if (resumeId) renderLive();
   }
 }
 
@@ -984,6 +1001,11 @@ async function attachToJob(jobId) {
     const snap = await api.getJob(jobId);
     state.activeJob = snap;
     if (Array.isArray(snap.logs_tail)) state.jobLogs = snap.logs_tail.slice(-300);
+    if (snap.state === "failed") {
+      stopElapsedTicker();
+      renderLive();
+      return;
+    }
     if (snap.handoff) state.handoff = snap.handoff;
     if (snap.state === "awaiting_host") {
       try {
@@ -1498,9 +1520,11 @@ function buildManuscriptSection() {
   ]) : null;
 
   const metaParts = [];
+  const pages = state.pageCheckResult?.total_pages ?? state.candidate?.pages;
+  const mainPages = state.pageCheckResult?.main_body_pages ?? state.candidate?.main_body_pages;
   if (state.candidate) {
-    if (state.candidate.pages != null) metaParts.push(`${t("pagesLabel")}: ${state.candidate.pages}`);
-    if (state.candidate.main_body_pages != null) metaParts.push(`${t("mainBodyLabel")}: ${state.candidate.main_body_pages}`);
+    if (pages != null) metaParts.push(`${t("pagesLabel")}: ${pages}`);
+    if (mainPages != null) metaParts.push(`${t("mainBodyLabel")}: ${mainPages}`);
     if (state.candidate.size_bytes != null) metaParts.push(`${Math.max(1, Math.round(state.candidate.size_bytes / 1024))} KB`);
   }
 
@@ -1521,7 +1545,7 @@ function buildManuscriptSection() {
   }
 
   const specimenBadge = state.candidate
-    ? `${(state.candidate.ext || "PDF").replace(/^\./, "").toUpperCase()}${state.candidate.pages != null ? ` · ${state.candidate.pages} pp` : ""}`
+    ? `${(state.candidate.ext || "PDF").replace(/^\./, "").toUpperCase()}${pages != null ? ` · ${pages} pp` : ""}`
     : (state.activeReport ? t("specimenSampleActive") : t("specimenAwaiting"));
 
   return el("section", { class: "panel-section card-manuscript" }, [
@@ -1626,13 +1650,14 @@ function buildVenueSection() {
     vMeta?.n_reviewers != null ? statCellNode(t("metricReviewers"), fmtNum(vMeta.n_reviewers, 2)) : null,
   ].filter(Boolean);
   const readout = statCells.length ? el("div", { class: "stat-strip" }, statCells) : null;
-  const poolHint = (pStats.directPdfs > 0 || vMeta?.main_body_page_limit)
+  const pageLimit = state.pageCheckResult ? state.pageCheckResult.limit : vMeta?.main_body_page_limit;
+  const poolHint = (pStats.directPdfs > 0 || pageLimit)
     ? el("p", {
       class: "field-hint num",
       style: "margin:8px 0 0;",
       text: [
         pStats.directPdfs > 0 ? `${t("metricDirectPdf")}: ${pStats.directPdfs}` : null,
-        vMeta?.main_body_page_limit ? `${t("limitLabel")}: ${vMeta.main_body_page_limit}p` : null,
+        pageLimit ? `${t("limitLabel")}: ${pageLimit}p` : null,
       ].filter(Boolean).join(" · "),
     })
     : null;
@@ -1705,6 +1730,7 @@ function buildRefsSection() {
       }
       if (last) {
         state.uploadedRefPool = { pool_id: last.pool_id, refs_id: last.refs_id || last.pool_id, pdf_count: last.pdf_count };
+        runPageCheck();
         renderConfigure();
         showToast(`${files.length} PDF(s) uploaded`, "ok");
       }
@@ -1753,6 +1779,7 @@ function buildRefsSection() {
           try {
             const rec = await api.registerPath(val, "refs_dir");
             state.uploadedRefPool = { pool_id: rec.id, refs_id: rec.id, pdf_count: rec.pdf_count };
+            runPageCheck();
             renderConfigure();
             showToast(rec.name, "ok");
           } catch (err) {
@@ -1932,11 +1959,8 @@ function buildLaunchSection() {
   const cliStr = buildCliPreviewString();
   let statusBanner = null;
   if (state.preflight) {
-    const ok = state.preflight.compliant && !state.preflight.requires_weak_override;
-    statusBanner = el("div", {
-      class: `banner ${ok ? "ok" : "warn"}`,
-      text: ok ? t("preflightOk") : t("preflightWarn"),
-    });
+    const notice = preflightNotice(state.preflight);
+    statusBanner = el("div", { class: `banner ${notice.tone}`, text: notice.text });
   }
   return el("section", { class: "panel-section card-launch" }, [
     el("div", { class: "section-head" }, [
@@ -1975,6 +1999,7 @@ function renderLive() {
   const stageNode = document.getElementById("ribbon-stage");
   const dotNode = document.getElementById("ribbon-dot");
   const msgNode = document.getElementById("ribbon-msg");
+  const errorSummary = formatJobError(job?.error).split("\n").pop();
   const progNode = document.getElementById("ribbon-progress");
   const cacheNode = document.getElementById("ribbon-cache");
   const fillNode = document.getElementById("progress-fill");
@@ -1995,7 +2020,7 @@ function renderLive() {
     const curStage = job.current_stage ? stageLabel(job.current_stage) : (stateLabel(job.state));
     stageNode.textContent = curStage;
     const activeStageObj = (job.stages || []).find((s) => s.id === job.current_stage);
-    msgNode.textContent = activeStageObj?.message || formatJobError(job.error) || stateLabel(job.state);
+    msgNode.textContent = errorSummary || activeStageObj?.message || stateLabel(job.state);
     const pct = typeof job.progress_pct === "number" ? Math.round(job.progress_pct) : null;
     progNode.textContent = pct !== null ? `${pct}%` : "…";
     cacheNode.textContent = String(job.cache_hits || 0);
@@ -2017,6 +2042,16 @@ function renderLive() {
   }
 
   const liveNodes = [];
+  if (job.state === "failed") {
+    liveNodes.push(el("section", { class: "panel-section" }, [
+      el("div", { class: "banner warn", text: errorSummary || t("stateFailed") }),
+      job.can_resume ? el("p", { class: "field-hint", text: t("resumeHint") }) : null,
+      job.can_resume ? el("button", {
+        id: "btn-resume-job", class: "btn-primary", type: "button", disabled: state.busy.start,
+        text: t("btnResumeJob"), onclick: () => launchEvaluation(null, job.job_id),
+      }) : null,
+    ]));
+  }
   if (job.state === "awaiting_host" && state.handoff) {
     liveNodes.push(buildHandoffBanner(state.handoff));
   }

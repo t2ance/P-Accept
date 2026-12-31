@@ -123,6 +123,7 @@ export const api = {
   blindPreview: (fileId) =>
     request(`/api/files/${encodeURIComponent(fileId)}/blind-preview`, { method: "POST", body: {} }),
   startJob: (evalReq) => request("/api/jobs", { method: "POST", body: evalReq }),
+  resumeJob: (jobId) => request(`/api/jobs/${encodeURIComponent(jobId)}/resume`, { method: "POST", body: {} }),
   listJobs: () => request("/api/jobs"),
   getJob: (jobId) => request(`/api/jobs/${encodeURIComponent(jobId)}`),
   cancelJob: (jobId) => request(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: {} }),

@@ -143,6 +143,8 @@ Kinetix ranked second for novelty but closer to fifth for experiments. The [revi
 
 Ask your agent to use **Min** for a first look or add `--token-mode standard` for a more thorough check. Actual token use depends on the papers, model, and cache. Strong submissions can trigger a second comparison with award or oral papers. Add `--no-oral` to skip it.
 
+If Stage C fails with caching enabled, choose **Live Run → Resume from checkpoint** in the same workbench session. The new job copies the failed job's checkpoint and reuses its settings. For the CLI, repeat the original `evaluate` command with `--resume-stage-c --checkpoint <copy-of-cache.jsonl>` and a new output path. Keep the original manuscript and local peers. Recovery stops if the initial Stage A/B results cannot be reused. Remaining requests, including retries and any optional second comparison, may incur charges.
+
 ## How it works
 
 [![Match ten papers, hide identities, compare value and evidence, and produce a review.](figures/v41_workflow.svg)](prompts/README.md)

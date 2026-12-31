@@ -134,6 +134,7 @@ _TERMINAL_SECTION_RE = re.compile(
     r"reproducibility\s+statement|"
     r"broader\s+impact|"
     r"artifact\s+appendix|"
+    r"(?:neurips\s+)?paper\s+checklist|"
     r"appendix\b|"
     rf"{_SPACED_TERMINAL_HEADERS}"
     r")[^\S\r\n]*(?:\*{2})?[^\S\r\n]*[:.]?[^\S\r\n]*)\r?$"
@@ -277,7 +278,7 @@ _AFFILIATION_FOOTNOTE_RE = re.compile(
 )
 
 
-def _extract_cleaned_pages(pdf_path: str | Path, max_pages: int = 20) -> tuple[list[str], list[str], str]:
+def _extract_cleaned_pages(pdf_path: str | Path, max_pages: int = 50) -> tuple[list[str], list[str], str]:
     """Extract per-page geometry-cleaned PDF text alongside metadata title and authors."""
     doc = pymupdf.open(str(pdf_path))
     meta_title, meta_authors = _detect_pdf_title_and_authors(doc)
@@ -419,20 +420,19 @@ def _extract_cleaned_pages(pdf_path: str | Path, max_pages: int = 20) -> tuple[l
                 lines.append(ln)
             if lines:
                 cleaned_blocks.append("\n".join(lines))
-        if cleaned_blocks:
-            out_pages.append("\n\n".join(cleaned_blocks))
+        out_pages.append("\n\n".join(cleaned_blocks))
 
     return out_pages, meta_authors, meta_title
 
 
-def extract_pdf_text_geometry_clean(pdf_path: str | Path, max_pages: int = 20) -> tuple[str, list[str], str]:
+def extract_pdf_text_geometry_clean(pdf_path: str | Path, max_pages: int = 50) -> tuple[str, list[str], str]:
     """Extract PDF text using PyMuPDF block geometry, stripping running headers/footers.
 
     Returns:
         (cleaned_text, detected_metadata_authors, detected_metadata_title)
     """
     out_pages, meta_authors, meta_title = _extract_cleaned_pages(pdf_path, max_pages=max_pages)
-    full_text = "\n\n".join(out_pages)
+    full_text = "\n\n".join(page for page in out_pages if page)
     # Rejoin hyphenated line breaks from two-column PDFs (e.g., "architec-\nture" -> "architecture")
     full_text = re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", full_text)
     return full_text, meta_authors, meta_title
@@ -440,7 +440,7 @@ def extract_pdf_text_geometry_clean(pdf_path: str | Path, max_pages: int = 20) -
 
 def count_main_body_pages_from_pages(out_pages: list[str]) -> int:
     """Count PDF pages containing substantive main body before References/Appendix."""
-    if not out_pages:
+    if not any(page.strip() for page in out_pages):
         return 0
     joined = "\n\n".join(out_pages)
     main_body, _, _ = split_body_and_technical_appendix(joined)
@@ -578,6 +578,34 @@ _TECHNICAL_APPENDIX_HEADER_RE = re.compile(
     r"))\r?$"
 )
 
+# ACL/EMNLP/NeurIPS appendix headings come out of PyMuPDF as the section number alone on its line and the
+# title on the next ("A\nImplementation Details", "B.2\n3D Reconstruction"). _is_letter_line_heading decides
+# which matches are headings.
+_LETTER_LINE_HEADER_RE = re.compile(
+    r"(?m)^[^\S\r\n]*(?P<header>[A-Z](?:\.\d+)*\.?[^\S\r\n]*\r?\n[^\S\r\n]*[A-Z0-9][^\r\n]*?)[^\S\r\n]*\r?$"
+)
+# A reference entry that a block boundary splits after an author initial ("M.\nZhang (2024). ...") or a leading
+# article ("A\nUnified Framework for ...") reads as an entry on its first line, or carries the rest of the entry
+# (year, venue, pages) on nearby lines of the same block.
+_REFERENCE_ENTRY_MARKER_RE = re.compile(
+    r"\b(?:19|20)\d{2}[a-z]?\.(?=\s|$)|\((?:19|20)\d{2}[a-z]?\)|\barXiv\b|\bProceedings\b|\bpp\.\s*\d|\bpages\s+\d"
+)
+_REFERENCE_ENTRY_TAIL_RE = re.compile(
+    r"\.\s+In\s+(?:Proceedings|Advances|Findings|[A-Z][a-z]*[A-Z][A-Za-z]*)\b|\bpages\s+\d+\s*[-–]\s*\d+"
+    r"|\bpp\.\s*\d|\barXiv\s+preprint\b|\bCoRR\b|\babs/\d|\b\d+\(\d+\):\d+"
+)
+# A wrapped list of authors may end just before a publication year, as in "Smith. 2024.".
+_REFERENCE_CONTINUATION_RE = re.compile(
+    r"(?:^|\.\s+)(?:19|20)\d{2}[a-z]?\.(?=\s|$)"
+    r"|^\((?:19|20)\d{2}[a-z]?\)\.?(?=\s|$)"
+    r"|^In\s+(?:Proceedings of|Advances in Neural|Findings of)\b"
+)
+_NEXT_LINE_RE = re.compile(r"\r?\n([^\r\n]*)")
+_SECTION_NUMBER_RE = re.compile(
+    r"^[^\S\r\n]*(?:(?:#{1,4}|\*{2})[^\S\r\n]*)?(?:(?i:appendix)[^\S\r\n]+)?(?P<num>[A-Z](?:\.\d+)*)\.?(?=\s|:|$)"
+)
+_CONTAINER_SECTION_PREFIXES = ("artifact appendix", "neurips paper checklist", "paper checklist")
+
 _NON_TECHNICAL_TERMINAL_PREFIXES = (
     "references",
     "bibliography",
@@ -594,6 +622,7 @@ _NON_TECHNICAL_TERMINAL_PREFIXES = (
     "reproducibility statement",
     "artifact appendix",
     "neurips paper checklist",
+    "paper checklist",
 )
 
 
@@ -667,14 +696,76 @@ def _is_wrapped_appendix_prose_match(text: str, match: re.Match[str]) -> bool:
     return False
 
 
-def _is_non_technical_header(header_text: str) -> bool:
+def _section_title(header_text: str) -> str:
     norm = re.sub(r"\s+", " ", header_text.strip().lower()).lstrip("#* ")
-    norm = re.sub(
-        r"^(?:appendix(?:\s+[a-z0-9]+(?:\.\d+)*)?|supplementary\s+material|[a-z](?:\.\d+)?|\d+(?:\.\d+)*)\s*(?:[:.\-–—]\s*|\s+)",
+    return re.sub(
+        r"^(?:appendix(?:\s+[a-z0-9]+(?:\.\d+)*)?|supplementary\s+material|[a-z](?:\.\d+)*|\d+(?:\.\d+)*)\s*(?:[:.\-–—]\s*|\s+)",
         "",
         norm,
     ).strip()
-    return any(norm.startswith(p) for p in _NON_TECHNICAL_TERMINAL_PREFIXES)
+
+
+def _is_non_technical_header(header_text: str) -> bool:
+    return _section_title(header_text).startswith(_NON_TECHNICAL_TERMINAL_PREFIXES)
+
+
+def _is_letter_line_heading(text: str, match: re.Match[str]) -> bool:
+    """Tell a two-line lettered heading from a lone capital that starts a wrapped line.
+
+    The line above must be blank and the title must contain a word. The title line must not read as a reference
+    entry, and nearby lines in the same block must not continue an entry. Allow inline citations in the
+    opening paragraph of a technical appendix.
+    """
+    above = text[: match.start()].split("\n")
+    if len(above) >= 2 and above[-2].strip():
+        return False
+    title = match.group("header").split("\n", 1)[1]
+    if not re.search(r"[A-Za-z]{2}", title):
+        return False
+    if _REFERENCE_ENTRY_MARKER_RE.search(title) or _REFERENCE_ENTRY_TAIL_RE.search(title):
+        return False
+    # Look for a wrapped author list, title or venue within the same block. Avoid scanning
+    # deep into an appendix where ordinary prose may contain bibliographic citations.
+    pos = match.end()
+    for offset in range(3):
+        following = _NEXT_LINE_RE.match(text, pos)
+        if not following:
+            break
+        line = following.group(1).strip()
+        if not line:
+            break
+        if _REFERENCE_CONTINUATION_RE.search(line) or (offset == 0 and _REFERENCE_ENTRY_TAIL_RE.search(line)):
+            return False
+        pos = following.end()
+    return True
+
+
+def _resolve_lettered_sections(events: list[tuple[int, int, str, str, bool]]) -> list[tuple[int, int, str, str]]:
+    """Place lettered headings in the sections that contain them.
+
+    A heading numbered under a dropped section is dropped with it at any depth (D.1 and D.1.2 under "D Broader
+    Impacts", A.2.1 under "A.2 Broader Impact"). An unnumbered Artifact Appendix or Paper Checklist holds the
+    lettered headings after it as its own subsections until the lettering restarts at A, which opens an appendix
+    placed after it; an artifact appendix's own "A Abstract" stays inside. A numbered "D Artifact Appendix" is a
+    dropped section like any other, so "E" after it opens normally.
+    """
+    resolved: list[tuple[int, int, str, str]] = []
+    in_container = False
+    dropped_num: str | None = None
+    for start, end, kind, hdr, lettered in events:
+        num_match = _SECTION_NUMBER_RE.match(hdr)
+        num = num_match.group("num") if num_match else ""
+        if lettered and in_container and (num != "A" or _section_title(hdr).startswith("abstract")):
+            continue
+        in_container = False
+        if dropped_num and num.startswith(dropped_num + "."):
+            kind = "drop"
+        else:
+            dropped_num = num if num and kind == "drop" else None
+        if kind == "drop" and not num and _section_title(hdr).startswith(_CONTAINER_SECTION_PREFIXES):
+            in_container = True
+        resolved.append((start, end, kind, hdr))
+    return resolved
 
 
 def _is_terminal_heading(text: str, match: re.Match[str]) -> bool:
@@ -734,8 +825,8 @@ def split_body_and_technical_appendix(text: str) -> tuple[str, str, dict[str, An
     """
     min_pos, inline_min_pos = _terminal_section_min_positions(len(text))
 
-    anchor_events: list[tuple[int, int, str, str]] = []
-    bare_lettered_events: list[tuple[int, int, str, str]] = []
+    anchor_events: list[tuple[int, int, str, str, bool]] = []
+    bare_lettered_events: list[tuple[int, int, str, str, bool]] = []
     guard_triggered = False
     for m in _TERMINAL_SECTION_RE.finditer(text):
         hdr = m.group("header")
@@ -746,11 +837,11 @@ def split_body_and_technical_appendix(text: str) -> tuple[str, str, dict[str, An
             continue
         if m.start("header") >= min_pos:
             kind = "drop" if _is_non_technical_header(hdr) else "appendix"
-            anchor_events.append((m.start(), m.end(), kind, hdr))
+            anchor_events.append((m.start(), m.end(), kind, hdr, False))
 
     for m in _INLINE_TERMINAL_SECTION_RE.finditer(text):
         if m.start() >= inline_min_pos:
-            anchor_events.append((m.start(), m.end(), "drop", m.group(0)))
+            anchor_events.append((m.start(), m.end(), "drop", m.group(0), False))
 
     for m in _TECHNICAL_APPENDIX_HEADER_RE.finditer(text):
         hdr = m.group("header")
@@ -759,11 +850,16 @@ def split_body_and_technical_appendix(text: str) -> tuple[str, str, dict[str, An
             continue
         if m.start() >= min_pos:
             kind = "drop" if _is_non_technical_header(hdr) else "appendix"
-            ev = (m.start(), m.end(), kind, hdr)
             if re.match(r"(?i)^(?:appendix|supplementary\b)", hdr.strip()):
-                anchor_events.append(ev)
+                anchor_events.append((m.start(), m.end(), kind, hdr, False))
             else:
-                bare_lettered_events.append(ev)
+                bare_lettered_events.append((m.start(), m.end(), kind, hdr, True))
+
+    for m in _LETTER_LINE_HEADER_RE.finditer(text):
+        if m.start() >= min_pos and _is_letter_line_heading(text, m):
+            hdr = m.group("header")
+            kind = "drop" if _is_non_technical_header(hdr) else "appendix"
+            bare_lettered_events.append((m.start(), m.end(), kind, hdr, True))
 
     # Bare lettered headings (e.g., "A. Experimental Setup") BEFORE References / Appendix are IEEE/ACM
     # main-body subsections; only accept them AFTER at least one terminal/explicit-appendix anchor.
@@ -776,13 +872,14 @@ def split_body_and_technical_appendix(text: str) -> tuple[str, str, dict[str, An
         return text.strip(), "", {"appendix_available": False, "mid_sentence_guard_triggered": guard_triggered}
 
     events.sort(key=lambda e: (e[0], 0 if e[2] == "drop" else 1))
-    dedup: list[tuple[int, int, str, str]] = []
+    deduped: list[tuple[int, int, str, str, bool]] = []
     for ev in events:
-        if dedup and abs(ev[0] - dedup[-1][0]) <= 12:
-            if dedup[-1][2] == "appendix" and ev[2] == "drop":
-                dedup[-1] = ev
+        if deduped and abs(ev[0] - deduped[-1][0]) <= 12:
+            if deduped[-1][2] == "appendix" and ev[2] == "drop":
+                deduped[-1] = ev
             continue
-        dedup.append(ev)
+        deduped.append(ev)
+    dedup = _resolve_lettered_sections(deduped)
 
     first_cut = dedup[0][0]
     main_body = text[:first_cut].strip()
@@ -1084,7 +1181,16 @@ def blind_pdf_file(
     """Load a PDF file via geometry-aware extraction into a RawPaper ready for blinding."""
     p = Path(pdf_path)
     out_pages, meta_authors, meta_title = _extract_cleaned_pages(p)
-    raw_text = re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", "\n\n".join(out_pages))
+    raw_text = re.sub(
+        r"([A-Za-z])-\n([a-z])", r"\1\2", "\n\n".join(page for page in out_pages if page)
+    )
+    stripped_len = len(raw_text.strip())
+    # Scope the <200-char floor to multi-page PDFs so 1-page title-only drafts still load.
+    if stripped_len == 0 or (len(out_pages) >= 2 and stripped_len < 200):
+        raise ValueError(
+            f"PDF contains insufficient extractable text ({stripped_len} chars across "
+            f"{len(out_pages)} page(s)); it appears scanned or image-only: {p}"
+        )
     main_body_pages = count_main_body_pages_from_pages(out_pages)
     all_authors = list(authors or []) + meta_authors
     return RawPaper(
@@ -1728,7 +1834,10 @@ def render_blind_page_montages(
             if len(b) < 7 or b[6] != 0:
                 continue
             btxt = str(b[4]).strip()
-            if any(_is_terminal_heading(btxt, m) for m in _TERMINAL_SECTION_RE.finditer(btxt)):
+            if any(
+                _is_terminal_heading(btxt, m) and not _is_wrapped_appendix_prose_match(btxt, m)
+                for m in _TERMINAL_SECTION_RE.finditer(btxt)
+            ):
                 y0_f = float(b[1]) / h_pt
                 if term_y0_frac is None or y0_f < term_y0_frac:
                     term_y0_frac = y0_f

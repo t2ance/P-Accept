@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from pathlib import Path
 
 import pymupdf
@@ -317,12 +318,15 @@ def _make_v41_cohort(tmp_path: Path) -> tuple[Path, Path]:
     return cand_pdf, refs_dir
 
 
-def test_v41_cli_e2e_triggered_isolated_c_mock(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("vision_fallback", [False, True])
+def test_v41_cli_e2e_triggered_isolated_c_mock(tmp_path: Path, monkeypatch, capsys, vision_fallback) -> None:
     cand_pdf, refs_dir = _make_v41_cohort(tmp_path)
 
     parser = cli_mod.build_parser()
 
     class _V41EscalatingMock(BaseOfflineEvaluator):
+        supports_vision = True
+        cache_options = ("mock-endpoint",)
         provider, model = "mock", "gpt-6.2-sol"
 
         def complete_json(self, system_prompt, user_prompt, **kwargs):
@@ -357,7 +361,13 @@ def test_v41_cli_e2e_triggered_isolated_c_mock(tmp_path: Path, monkeypatch) -> N
             if "routing_hypotheses" in user_prompt or "MANUSCRIPT TEXT:" in user_prompt:
                 m_peer = re.search(r"PEER_TOK_(\d+)", user_prompt)
                 tag = "CAND" if "CAND_HBM_TOK" in user_prompt else f"PEER_{int(m_peer.group(1)) if m_peer else 9:02d}"
-                return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=_sample_v41_stage_a_payload(tag=tag))
+                if vision_fallback and kwargs.get("image_paths"):
+                    self.supports_vision = False
+                return EvalResponse(
+                    model=self.model, provider=self.provider, raw_text="{}",
+                    parsed=_sample_v41_stage_a_payload(tag=tag),
+                    metadata={"vision_used": self.supports_vision},
+                )
 
             is_val_channel = "Internal Counterfactual Deltas vs B*" in user_prompt and "Tracked Evidence Gaps" not in user_prompt
             blocks = []
@@ -378,10 +388,12 @@ def test_v41_cli_e2e_triggered_isolated_c_mock(tmp_path: Path, monkeypatch) -> N
 
     monkeypatch.setattr(cli_mod, "create_evaluator", lambda spec, **kw: _V41EscalatingMock())
     out_mock = tmp_path / "mock_v41.md"
+    checkpoint = tmp_path / "resume.jsonl"
     mock_argv = [
         "evaluate", "--candidate", str(cand_pdf), "--refs-dir", str(refs_dir), "--no-oral",
         "--venue", "ICLR", "--year", "2026", "--ref-year", "2025", "--k", "10", "--permutations", "3",
-        "--token-mode", "standard", "--prompt-version", "v4_1", "--model", "mock:gpt-6.2-sol", "--no-cache", "--no-pdf", "--out", str(out_mock),
+        "--token-mode", "standard", "--prompt-version", "v4_1", "--model", "mock:gpt-6.2-sol",
+        "--checkpoint", str(checkpoint), "--no-pdf", "--out", str(out_mock),
     ]
     assert cli_mod.cmd_evaluate(parser.parse_args(mock_argv)) == 0
     mock_payload = json.loads(out_mock.with_suffix(".json").read_text(encoding="utf-8"))
@@ -395,6 +407,34 @@ def test_v41_cli_e2e_triggered_isolated_c_mock(tmp_path: Path, monkeypatch) -> N
     assert "Stage A Factual Skeleton Audit (`v4_1`)" in md_txt
     assert "+18.0% (+7.4 tok/s) at equal VRAM" in md_txt
     assert "Context-Isolated 3-Step Arbitration" in md_txt
+
+    # Replay up to C1, then verify a missing earlier entry stops before any inference.
+    records = checkpoint.read_text(encoding="utf-8").splitlines(keepends=True)
+    assert any(json.loads(line).get("vision_unsupported") for line in records) == vision_fallback
+    first_c = next(i for i, line in enumerate(records) if "charges" in json.loads(line).get("parsed", {}))
+    calls = []
+    original = _V41EscalatingMock.complete_json
+
+    def only_c(self, system, user, **kwargs):
+        calls.append(system)
+        assert "Blind Evidence Prosecutor" in system or "Evidence-Bound Manuscript Defender" in system or "[Paper_A]" in user
+        return original(self, system, user, **kwargs)
+
+    monkeypatch.setattr(_V41EscalatingMock, "complete_json", only_c)
+    resume_argv = mock_argv + ["--resume-stage-c"]
+    checkpoint.write_text("".join(records[:first_c]), encoding="utf-8")
+    assert cli_mod.cmd_evaluate(parser.parse_args(resume_argv)) == 0
+    assert calls and "Blind Evidence Prosecutor" in calls[0]
+    calls.clear()
+    # A different endpoint must not inherit the original cache or its vision marker.
+    if vision_fallback:
+        monkeypatch.setattr(_V41EscalatingMock, "cache_options", ("other-endpoint",))
+    else:
+        checkpoint.write_text("".join(records[:first_c - 1]), encoding="utf-8")
+    assert cli_mod.main(resume_argv) == 2
+    stderr = capsys.readouterr().err
+    assert "Stage A/B cache does not match" in stderr and "Traceback" not in stderr
+    assert not calls
 
 
 def test_v41_cli_e2e_host_subagent_conflict_escalation(tmp_path: Path) -> None:
@@ -1641,7 +1681,14 @@ def test_v41_active_dims_validation() -> None:
     assert partial_rk.feature_dict_v2()["r_novelty"] == 0.65
 
 
-def test_v41_c1_c2_candidate_only_no_leak_and_truncation() -> None:
+@pytest.mark.parametrize("first_reply", [None, {"wrong": []}, {"resolutions": []}])
+def test_v41_c1_c2_candidate_only_no_leak_and_truncation(monkeypatch, first_reply, tmp_path) -> None:
+    progress_events = []
+    monkeypatch.setattr(
+        ranking_mod.progress, "emit_stage",
+        lambda stage, state, *args, **kwargs: progress_events.append((stage, state)),
+    )
+
     class _LeakAndTruncEval(BaseOfflineEvaluator):
         provider, model = "mock", "gpt-6.2-sol"
         supports_kv_cache = True
@@ -1657,6 +1704,8 @@ def test_v41_c1_c2_candidate_only_no_leak_and_truncation() -> None:
                 })
             if "Evidence-Bound Manuscript Defender" in system_prompt:
                 self.c2_prompts.append(user_prompt)
+                if first_reply is not None and len(self.c2_prompts) == 1:
+                    return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=first_reply)
                 return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed={
                     "resolutions": [{"charge_id": "Q1", "verification_status": "supported", "impact": "none", "evidence_span": "Sec 3", "affected_claims": ["C1"], "resolution_note": "Verified."}],
                     "routing_override": {"override": False, "new_contribution_type": None, "new_evidence_paradigm": None, "evidence_reason": "None"},
@@ -1669,11 +1718,13 @@ def test_v41_c1_c2_candidate_only_no_leak_and_truncation() -> None:
     long_cand = "Abstract\nMethod\n" + ("C" * 50000) + "\nAppendix Proof\n" + ("D" * 1000)
     long_ref = "Abstract\nMethod\n" + ("R" * 50000) + "\nAppendix Proof\n" + ("E" * 1000)
     leak_ev = _LeakAndTruncEval()
+    checkpoint = ranking_mod.CheckpointStore(tmp_path / "stage-c.jsonl")
     pw_res = ranking_mod.run_direct_pairwise_verification(
         candidate_key="cand_k",
         candidate_blind_text=long_cand,
         anchor_refs=[("ref_k", long_ref)],
         evaluator=leak_ev,
+        checkpoint=checkpoint,
         bidirectional=True,
         workers=2,
         prompt_version=ranking_mod.V41_PROMPT_VERSION,
@@ -1687,7 +1738,15 @@ def test_v41_c1_c2_candidate_only_no_leak_and_truncation() -> None:
         isolated_v41_arbitration=True,
         v41_c1_c2_candidate_only=True,
     )
-    assert len(leak_ev.c2_prompts) == 1
+    assert len(leak_ev.c2_prompts) == 1 + int(first_reply is not None)
+    if first_reply is not None:
+        assert "Schema validation error on previous attempt" in leak_ev.c2_prompts[1]
+    records = [json.loads(line)["parsed"] for line in checkpoint.path.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 4  # One C1, one validated C2, two duel orientations.
+    assert records[1]["resolutions"][0]["charge_id"] == "Q1"
+    assert progress_events.index(("stage_c1", "completed")) < progress_events.index(("stage_c2", "running"))
+    assert progress_events.index(("stage_c2", "running")) < progress_events.index(("stage_c2", "completed"))
+    assert progress_events.index(("stage_c2", "completed")) < progress_events.index(("stage_c3", "running"))
     assert "stage_c_truncated=True" in leak_ev.c2_prompts[0]
     assert "stage_c_truncated=False" not in leak_ev.c2_prompts[0]
     assert len(leak_ev.c3_prompts) == 2
@@ -1696,6 +1755,89 @@ def test_v41_c1_c2_candidate_only_no_leak_and_truncation() -> None:
         assert "stage_c_truncated=True" in c3_p
         assert "stage_c_truncated=False" not in c3_p
     assert pw_res.defender_by_paper["cand_k"][0]["verification_status"] == "supported"
+
+
+def test_v41_c2_short_circuit_when_c1_has_no_charges(tmp_path: Path, monkeypatch) -> None:
+    from p_accept.evaluators.base import CheckpointStore
+    from p_accept.evaluators.subagent import HostSubagentOfflineEvaluator, SubagentTasksPending
+
+    class _EmptyProsecutorEval(BaseOfflineEvaluator):
+        provider, model = "mock", "gpt-6.2-sol"
+        supports_kv_cache = True
+
+        def __init__(self) -> None:
+            self.c1_calls = 0
+            self.c2_calls = 0
+            self.c3_prompts: list[str] = []
+
+        def complete_json(self, system_prompt: str, user_prompt: str, **kw):
+            if "Blind Evidence Prosecutor" in system_prompt:
+                self.c1_calls += 1
+                return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed={"charges": []})
+            if "Evidence-Bound Manuscript Defender" in system_prompt:
+                self.c2_calls += 1
+                return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed={
+                    "resolutions": [],
+                    "routing_override": {
+                        "override": True,
+                        "new_contribution_type": "theory",
+                        "new_evidence_paradigm": "proof",
+                        "evidence_reason": "Pure proof.",
+                    },
+                })
+            self.c3_prompts.append(user_prompt)
+            return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed={
+                "value_comparison": "V", "credibility_comparison": "H", "routing_override_note": "None.", "winner": "A", "verdict_reason": "A leads.",
+            })
+
+    common_kw = dict(
+        candidate_key="cand_k",
+        candidate_blind_text="Abstract\nMethod\nCandidate content.",
+        anchor_refs=[("ref_k", "Abstract\nMethod\nReference content.")],
+        bidirectional=True,
+        workers=1,
+        prompt_version=ranking_mod.V41_PROMPT_VERSION,
+        isolated_v41_arbitration=True,
+    )
+
+    events = []
+    monkeypatch.setattr(ranking_mod.progress, "emit_stage", lambda stage, state, *_: events.append((stage, state)))
+    ev_cand_only = _EmptyProsecutorEval()
+    pw_cand_only = ranking_mod.run_direct_pairwise_verification(
+        evaluator=ev_cand_only, v41_c1_c2_candidate_only=True, **common_kw
+    )
+    assert (ev_cand_only.c1_calls, ev_cand_only.c2_calls, len(ev_cand_only.c3_prompts)) == (1, 0, 2)
+    assert pw_cand_only.defender_by_paper["cand_k"] == []
+    assert events == [("stage_c1", "completed"), ("stage_c2", "skipped"), ("stage_c3", "running")]
+
+    ev_std = _EmptyProsecutorEval()
+    ranking_mod.run_direct_pairwise_verification(
+        evaluator=ev_std, v41_c1_c2_candidate_only=False, **common_kw
+    )
+    assert (ev_std.c1_calls, ev_std.c2_calls, len(ev_std.c3_prompts)) == (2, 2, 2)
+    assert all("RoutingOverride=theory/proof: Pure proof." in p for p in ev_std.c3_prompts)
+
+    ckpt = CheckpointStore(tmp_path / "empty_c1_host.jsonl")
+    sub_ev = HostSubagentOfflineEvaluator(model="subagent")
+    with pytest.raises(SubagentTasksPending) as exc_c1:
+        ranking_mod.run_direct_pairwise_verification(
+            evaluator=sub_ev, checkpoint=ckpt, v41_c1_c2_candidate_only=True, **common_kw
+        )
+    assert exc_c1.value.stage == "stage_c_isolated_pd"
+    assert len(exc_c1.value.tasks) == 1
+    assert exc_c1.value.tasks[0]["stage"] == "stage_c_prosecutor"
+    ckpt.put(exc_c1.value.tasks[0]["cache_key"], {"paper_key": "cand_k", "parsed": {"charges": []}})
+
+    with pytest.raises(SubagentTasksPending) as exc_c3:
+        ranking_mod.run_direct_pairwise_verification(
+            evaluator=HostSubagentOfflineEvaluator(model="subagent"),
+            checkpoint=ckpt,
+            v41_c1_c2_candidate_only=True,
+            **common_kw,
+        )
+    assert exc_c3.value.stage == "stage_c"
+    assert all(t["stage"] == "stage_c" for t in exc_c3.value.tasks)
+    assert len(exc_c3.value.tasks) == 2
 
 
 def test_v41_protocol_receipt_token_modes_and_oral_k_fallback(tmp_path: Path, monkeypatch) -> None:
@@ -1908,3 +2050,279 @@ def test_step1_page_limit_pinning_and_direct_reject(tmp_path: Path, monkeypatch)
             ])
         )
     assert reached["called"] is True
+
+
+def test_v41_stage_b_skips_overall_warmup_barrier_for_concurrent_aspects() -> None:
+    """v4_1 aspect forks share no KV-cache prefix, so overall and other dims dispatch together."""
+    from p_accept.rubric import validate_v41_stage_a_payload, v41_to_dossier
+
+    dossiers = [
+        TechnicalDossier(tag, "mock:m", v41_to_dossier(validate_v41_stage_a_payload(_sample_v41_stage_a_payload(tag=tag))))
+        for tag in ("CAND", "REF1", "REF2")
+    ]
+    overall_started = threading.Event()
+    other_started = threading.Event()
+    overlap_results: list[bool] = []
+    lock = threading.Lock()
+
+    class _ConcurrentV41Eval(BaseOfflineEvaluator):
+        provider, model = "mock", "gpt-6.2-sol"
+        supports_kv_cache = True
+
+        def complete_json(self, sys_p: str, usr_p: str, **_kw):
+            ids = re.findall(r"^### \[(Paper_\d+)\]", usr_p, flags=re.M)
+            out: dict = {"ranking": ids}
+            if "OVERALL MERIT" in usr_p:
+                overall_started.set()
+                saw_other = other_started.wait(timeout=5.0)
+                with lock:
+                    overlap_results.append(saw_other)
+                out["brief_rationales"] = {ids[0]: "Top."}
+            else:
+                other_started.set()
+                overall_started.wait(timeout=5.0)
+            return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=out)
+
+    ranking_mod.run_comparative_ranking(
+        dossiers[0], dossiers[1:], _ConcurrentV41Eval(), n_permutations=2,
+        prompt_version=V41_PROMPT_VERSION, independent_dims=True, workers=4,
+        active_dims=ranking_mod.V41_CORE_DIMENSIONS,
+    )
+    assert overlap_results == [True, True]
+    assert overall_started.is_set() and other_started.is_set()
+
+
+def test_v4_ruler_stage_b_keeps_overall_warmup_barrier() -> None:
+    """Non-v4_1 versions still finish all overall warmup tasks before starting other dims."""
+    from p_accept.rubric import validate_v41_stage_a_payload, v41_to_dossier
+
+    dossiers = [
+        TechnicalDossier(tag, "mock:m", v41_to_dossier(validate_v41_stage_a_payload(_sample_v41_stage_a_payload(tag=tag))))
+        for tag in ("CAND", "REF1", "REF2")
+    ]
+    n_perms = 2
+    lock = threading.Lock()
+    overall_done = 0
+    overall_done_when_other_started: list[int] = []
+    other_started_before_overall_done: list[bool] = []
+    overall_entry_barrier = threading.Barrier(n_perms, timeout=5.0)
+
+    class _BarrierRulerEval(BaseOfflineEvaluator):
+        provider, model = "mock", "gpt-6.2-sol"
+        supports_kv_cache = True
+
+        def complete_json(self, sys_p: str, usr_p: str, **_kw):
+            nonlocal overall_done
+            ids = re.findall(r"^### \[(Paper_\d+)\]", usr_p, flags=re.M)
+            out: dict = {"ranking": ids}
+            if "OVERALL MERIT" in usr_p:
+                overall_entry_barrier.wait()
+                with lock:
+                    other_started_before_overall_done.append(bool(overall_done_when_other_started))
+                    overall_done += 1
+                out["brief_rationales"] = {ids[0]: "Top."}
+            else:
+                with lock:
+                    overall_done_when_other_started.append(overall_done)
+            return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=out)
+
+    ranking_mod.run_comparative_ranking(
+        dossiers[0], dossiers[1:], _BarrierRulerEval(), n_permutations=n_perms,
+        prompt_version=ranking_mod.RULER_PROMPT_VERSION, independent_dims=True, workers=4,
+        active_dims=ranking_mod.V41_CORE_DIMENSIONS,
+    )
+    assert other_started_before_overall_done == [False] * n_perms
+    assert len(overall_done_when_other_started) == n_perms * (len(ranking_mod.V41_CORE_DIMENSIONS) - 1)
+    assert all(count == n_perms for count in overall_done_when_other_started)
+
+
+_VALID_C1_PROS_PAYLOAD = {
+    "charges": [
+        {
+            "charge_id": "Q1",
+            "claim_id": "C1",
+            "charge_type": "unablated_confounder",
+            "manuscript_span": "Sec 2",
+            "challenge": "Check baseline.",
+        }
+    ]
+}
+_VALID_C2_DEF_PAYLOAD = {
+    "resolutions": [
+        {
+            "charge_id": "Q1",
+            "verification_status": "supported",
+            "impact": "none",
+            "evidence_span": "Table 1",
+            "affected_claims": ["C1"],
+            "resolution_note": "Verified.",
+        }
+    ],
+    "routing_override": {
+        "override": False,
+        "new_contribution_type": None,
+        "new_evidence_paradigm": None,
+        "evidence_reason": "None",
+    },
+}
+_VALID_C3_JUDGE_PAYLOAD = {
+    "value_comparison": "V",
+    "credibility_comparison": "H",
+    "routing_override_note": "None.",
+    "winner": "A",
+    "verdict_reason": "Consistent.",
+}
+
+
+def test_v41_stage_c1_prosecutor_retries_once_and_preserves_cache_key(tmp_path: Path) -> None:
+    """C1 Prosecutor retries once with tail-appended hint while caching under original prompt key."""
+    import hashlib
+    from p_accept.evaluators.base import CheckpointStore
+    from p_accept.rubric import v41_prompt_digest
+
+    pros_prompts: list[str] = []
+
+    class _FlakyProsecutorEval(BaseOfflineEvaluator):
+        provider, model = "mock", "m1"
+
+        def complete_json(self, sys_p: str, usr_p: str, **_kw):
+            if "Blind Evidence Prosecutor" in sys_p:
+                pros_prompts.append(usr_p)
+                parsed = {"charges": [{"charge_id": "Q1"}]} if len(pros_prompts) == 1 else _VALID_C1_PROS_PAYLOAD
+                return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=parsed)
+            if "Evidence-Bound Manuscript Defender" in sys_p:
+                return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=_VALID_C2_DEF_PAYLOAD)
+            return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=_VALID_C3_JUDGE_PAYLOAD)
+
+    ev = _FlakyProsecutorEval()
+    ckpt = CheckpointStore(tmp_path / "c1_retry.sqlite")
+    pw = ranking_mod.run_direct_pairwise_verification(
+        "CAND", "Main text", [("REF1", "Ref text")], ev,
+        checkpoint=ckpt, prompt_version=V41_PROMPT_VERSION,
+        bidirectional=False, isolated_v41_arbitration=True, v41_c1_c2_candidate_only=True,
+    )
+    assert len(pros_prompts) == 2
+    assert pros_prompts[1].startswith(pros_prompts[0])
+    assert "[Schema validation error on previous attempt:" in pros_prompts[1]
+    assert pw.defender_by_paper["CAND"][0]["charge_id"] == "Q1"
+
+    p_dig = v41_prompt_digest("v41_stage_c_prosecutor_system")
+    orig_sha = hashlib.sha256(pros_prompts[0].encode("utf-8")).hexdigest()[:16]
+    orig_key = CheckpointStore.make_key("v41_c1_pros", p_dig, *CheckpointStore.evaluator_key_parts(ev), orig_sha)
+    assert ckpt.get(orig_key) is not None
+
+
+def test_v41_stage_c2_defender_retries_once_on_charge_coverage_error(tmp_path: Path) -> None:
+    """C2 Defender retries once on missing charge coverage and keeps cache key tied to original prompt."""
+    import hashlib
+    from p_accept.evaluators.base import CheckpointStore
+    from p_accept.rubric import v41_prompt_digest
+
+    def_prompts: list[str] = []
+
+    class _FlakyDefenderEval(BaseOfflineEvaluator):
+        provider, model = "mock", "m1"
+
+        def complete_json(self, sys_p: str, usr_p: str, **_kw):
+            if "Blind Evidence Prosecutor" in sys_p:
+                return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=_VALID_C1_PROS_PAYLOAD)
+            if "Evidence-Bound Manuscript Defender" in sys_p:
+                def_prompts.append(usr_p)
+                parsed = (
+                    {"resolutions": [], "routing_override": {"override": False}}
+                    if len(def_prompts) == 1
+                    else _VALID_C2_DEF_PAYLOAD
+                )
+                return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=parsed)
+            return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=_VALID_C3_JUDGE_PAYLOAD)
+
+    ev = _FlakyDefenderEval()
+    ckpt = CheckpointStore(tmp_path / "c2_retry.sqlite")
+    pw = ranking_mod.run_direct_pairwise_verification(
+        "CAND", "Main text", [("REF1", "Ref text")], ev,
+        checkpoint=ckpt, prompt_version=V41_PROMPT_VERSION,
+        bidirectional=False, isolated_v41_arbitration=True, v41_c1_c2_candidate_only=True,
+    )
+    assert len(def_prompts) == 2
+    assert def_prompts[1].startswith(def_prompts[0])
+    assert "[Schema validation error on previous attempt:" in def_prompts[1]
+    assert pw.defender_by_paper["CAND"][0]["verification_status"] == "supported"
+
+    d_dig = v41_prompt_digest("v41_stage_c_defender_system")
+    orig_sha = hashlib.sha256(def_prompts[0].encode("utf-8")).hexdigest()[:16]
+    orig_key = CheckpointStore.make_key("v41_c2_def", d_dig, *CheckpointStore.evaluator_key_parts(ev), orig_sha)
+    assert ckpt.get(orig_key) is not None
+
+
+@pytest.mark.parametrize("fail_stage", ["prosecutor", "defender"])
+def test_v41_stage_c1_c2_stop_after_two_failed_attempts(tmp_path: Path, fail_stage: str) -> None:
+    """Repeated schema/coverage ValueErrors stop cleanly after exactly 2 attempts."""
+    from p_accept.evaluators.base import CheckpointStore
+
+    calls = {"pros": 0, "def": 0}
+
+    class _AlwaysInvalidEval(BaseOfflineEvaluator):
+        provider, model = "mock", "m1"
+
+        def complete_json(self, sys_p: str, usr_p: str, **_kw):
+            if "Blind Evidence Prosecutor" in sys_p:
+                calls["pros"] += 1
+                parsed = {"charges": [{"bad": True}]} if fail_stage == "prosecutor" else _VALID_C1_PROS_PAYLOAD
+                return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=parsed)
+            if "Evidence-Bound Manuscript Defender" in sys_p:
+                calls["def"] += 1
+                parsed = {"resolutions": [], "routing_override": {"override": False}}
+                return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=parsed)
+            return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=_VALID_C3_JUDGE_PAYLOAD)
+
+    expected_msg = (
+        r"Stage C1 Prosecutor \(CAND\) failed schema validation"
+        if fail_stage == "prosecutor"
+        else r"Stage C2 Defender \(CAND\) failed schema validation.*omitted resolution"
+    )
+    with pytest.raises(ValueError, match=expected_msg):
+        ranking_mod.run_direct_pairwise_verification(
+            "CAND", "Main text", [("REF1", "Ref text")], _AlwaysInvalidEval(),
+            checkpoint=CheckpointStore(tmp_path / f"fail_{fail_stage}.sqlite"),
+            prompt_version=V41_PROMPT_VERSION,
+            bidirectional=False, isolated_v41_arbitration=True, v41_c1_c2_candidate_only=True,
+        )
+    if fail_stage == "prosecutor":
+        assert calls == {"pros": 2, "def": 0}
+    else:
+        assert calls == {"pros": 1, "def": 2}
+
+
+@pytest.mark.parametrize("fail_stage", ["prosecutor", "defender"])
+def test_v41_stage_c1_c2_propagate_non_value_error_without_retry(tmp_path: Path, fail_stage: str) -> None:
+    """Non-ValueError failures (API/auth/network) propagate immediately on attempt 1."""
+    from p_accept.evaluators.base import CheckpointStore
+
+    calls = {"pros": 0, "def": 0}
+
+    class _RuntimeErrorEval(BaseOfflineEvaluator):
+        provider, model = "mock", "m1"
+
+        def complete_json(self, sys_p: str, usr_p: str, **_kw):
+            if "Blind Evidence Prosecutor" in sys_p:
+                calls["pros"] += 1
+                if fail_stage == "prosecutor":
+                    raise RuntimeError("API auth failed")
+                return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=_VALID_C1_PROS_PAYLOAD)
+            if "Evidence-Bound Manuscript Defender" in sys_p:
+                calls["def"] += 1
+                raise RuntimeError("Network timeout")
+            return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=_VALID_C3_JUDGE_PAYLOAD)
+
+    expected_err = "API auth failed" if fail_stage == "prosecutor" else "Network timeout"
+    with pytest.raises(RuntimeError, match=expected_err):
+        ranking_mod.run_direct_pairwise_verification(
+            "CAND", "Main text", [("REF1", "Ref text")], _RuntimeErrorEval(),
+            checkpoint=CheckpointStore(tmp_path / f"rt_{fail_stage}.sqlite"),
+            prompt_version=V41_PROMPT_VERSION,
+            bidirectional=False, isolated_v41_arbitration=True, v41_c1_c2_candidate_only=True,
+        )
+    if fail_stage == "prosecutor":
+        assert calls == {"pros": 1, "def": 0}
+    else:
+        assert calls == {"pros": 1, "def": 1}

@@ -6,10 +6,10 @@ import argparse
 from pathlib import Path
 from typing import Any
 
-from p_accept.cli import lookup_venue_page_limit, lookup_venue_params
+from p_accept.cli import lookup_venue_params
 from p_accept.evaluators.discovery import resolve_evaluator_spec
 from p_accept.gui.catalog import compute_arbuzov_gamma
-from p_accept.gui.contracts import EvaluationRequest
+from p_accept.gui.contracts import EvaluationRequest, GuiError
 from p_accept.gui.files import FileRegistry
 from p_accept.gui.pdf import PdfService
 from p_accept.protocol import (
@@ -27,6 +27,17 @@ class PreflightService:
     def __init__(self, files: FileRegistry, pdf: PdfService) -> None:
         self._files = files
         self._pdf = pdf
+
+    def page_check(self, req: EvaluationRequest) -> dict[str, Any]:
+        """Check the same registered manuscript and pool that the CLI will receive."""
+        refs = self._files.get_record(req.refs_id) if req.refs_id else None
+        if refs and not refs["is_dir"]:
+            raise GuiError(400, "INVALID_FIELD", "refs_id must identify a reference directory.", field="refs_id")
+        return self._pdf.page_check(
+            self._files.get_record(req.candidate_id)["path"], venue=req.venue, year=req.year,
+            main_page_limit=req.main_page_limit, refs_dir=refs["path"] if refs else None,
+            ref_venue=req.ref_venue,
+        )
 
     def check(self, req: EvaluationRequest) -> dict[str, Any]:
         """Run 0-token preflight checks and return structured warnings, deviations, and CLI preview."""
@@ -52,14 +63,7 @@ class PreflightService:
 
         yaml_pi, noise_v, n_rev = lookup_venue_params(req.venue, year=req.year, warn=False)
         eff_pi = float(req.accept_rate) if req.accept_rate is not None else yaml_pi
-        venue_known_limit = lookup_venue_page_limit(req.venue, year=req.year)
-        eff_limit = req.main_page_limit if req.main_page_limit is not None else venue_known_limit
-        page_check = self._pdf.page_check(
-            cand_path,
-            venue=req.venue,
-            year=req.year,
-            main_page_limit=eff_limit,
-        )
+        page_check = self.page_check(req)
 
         warnings = _collect_warnings(req, model_info=model_info, page_check=page_check, resolved_model=resolved_model)
         proto_override = bool((req.allow_nonstandard_protocol or "").strip())
@@ -89,7 +93,7 @@ class PreflightService:
                 "noise_ratio_v": noise_v if req.noise_scaling else None,
                 "n_reviewers": n_rev if req.noise_scaling else None,
                 "arbuzov_gamma": compute_arbuzov_gamma(noise_v, n_rev) if req.noise_scaling else 1.0,
-                "main_body_page_limit": eff_limit,
+                "main_body_page_limit": page_check["limit"],
             },
             "page_check": page_check,
             "resolved_model": resolved_model,

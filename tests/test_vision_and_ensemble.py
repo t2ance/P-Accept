@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pymupdf
 import pytest
+from openai import BadRequestError
 
 from p_accept.cli import main
 from p_accept.dossier import TechnicalDossier, aggregate_stage_a_veto_and_champion, extract_dossier
@@ -70,7 +72,9 @@ def test_openai_compat_encodes_images_and_falls_back_when_unsupported(tmp_path: 
     def _fallback_create(**kwargs):
         calls.append(kwargs)
         if isinstance(kwargs["messages"][1]["content"], list):
-            raise RuntimeError("400 Bad Request: image_url content type is not supported by this model")
+            message = "image_url content type is not supported by this model"
+            response = httpx.Response(400, request=httpx.Request("POST", "https://example.invalid"))
+            raise BadRequestError(message, response=response, body={"message": message})
         msg = SimpleNamespace(content='{"ok": "text_only"}')
         choice = SimpleNamespace(message=msg)
         usage = SimpleNamespace(prompt_tokens=8, completion_tokens=4)
@@ -632,7 +636,7 @@ def test_pipeline_and_stage2_propagate_ensemble_and_vision(tmp_path: Path, monke
         ]
     )
     assert rc == 0
-    assert created == [("codex:model-a", "high"), ("claude:model-b", None)] * 2
+    assert created == [("codex:model-a", "high"), ("claude:model-b", None)]
 
     # 1. Vision sent ONLY to eval_a (supports_vision=True) and NOT to eval_b (supports_vision=False)
     assert all(imgs for imgs in eval_a.stage_a_images)
@@ -696,3 +700,426 @@ def test_pipeline_and_stage2_propagate_ensemble_and_vision(tmp_path: Path, monke
     assert rc2 == 0
     payload2 = json.loads(out_novis.with_suffix(".json").read_text(encoding="utf-8"))
     assert payload2["protocol_audit"]["vision"] is False
+
+
+def _v41_sample_payload(tag: str = "Strong") -> dict:
+    return {
+        "research_area": "ML Systems",
+        "paper_core_claim": f"{tag} scheduling.",
+        "routing_hypotheses": {
+            "is_benchmark_paper": False,
+            "contribution_type": "strict_novelty_ruler",
+            "evidence_paradigm": "empirical",
+            "compute_regime": "light_or_medium_compute",
+            "rationale": "Factual route.",
+            "overridable_with_evidence": True,
+        },
+        "prior_baseline_context": {"prior_intuition": "Standard.", "claimed_breakthrough_delta": tag},
+        "claims": [{"id": "C1", "statement": tag, "scope": "Bench", "assumptions": [], "dependencies": [], "source_spans": ["S1"]}],
+        "internal_counterfactual_comparisons": [{
+            "claim_id": "C1", "baseline_type": "strong_prior", "baseline_description": "Prior",
+            "matched_constraints": "Equal VRAM", "metric": "latency", "baseline_value": "10ms", "proposed_value": "5ms",
+            "net_delta_summary": "2x faster", "pareto_axes": {}, "source_spans": ["T1"],
+        }],
+        "assumption_perturbation_audit": {
+            "applicable": True, "strictest_assumptions": [], "origin": "exogenous_reality",
+            "relaxation_delta_vs_baseline": "Holds.", "boundary_scientific_value": "Clear.",
+        },
+        "causal_replacement_ablations": [],
+        "hype_and_scope_alignment": [],
+        "technical_validity_audit": {
+            "proof_and_logic_status": "Sound.", "baseline_fairness_status": "Fair.",
+            "leakage_or_circularity_check": "None.", "compute_and_artifact_status": "Disclosed.",
+            "evidence_gaps": [],
+        },
+        "visibility": {"body_truncated": False, "appendix_available": False, "appendix_included": False},
+    }
+
+
+def _ruler_sample_payload(tag: str = "Strong") -> dict:
+    return {
+        "research_area": "ML Systems",
+        "paper_core_claim": f"{tag} scheduling.",
+        "routing": {
+            "is_benchmark_paper": False,
+            "contribution_type": "strict_novelty_ruler",
+            "evidence_paradigm": "empirical",
+            "compute_regime": "light_or_medium_compute",
+            "routing_rationale": "Factual route.",
+        },
+        "epistemic_audit": {
+            "q1_exogenous_vs_artificial": "Exogenous.",
+            "q2_causal_vs_accounting": "Causal.",
+            "q3_coupling_vs_stacking": "Coupled.",
+            "q4_stress_vs_sandbox": "Stressed.",
+        },
+        "novelty_audit": "Novel.",
+        "methodology_audit": "Sound.",
+        "experiments_audit": "Matched.",
+        "clarity_and_reproducibility": {"exposition_and_specs": "Clear.", "artifact_availability": "public_repo"},
+        "key_strengths": ["Fast."],
+        "key_weaknesses_and_gaps": ["Single GPU."],
+        "veto_audit": {
+            "active_traps": ["none"],
+            "fatal_flaw_severity": "none",
+            "fatal_flaw_reason": "None.",
+            "champion_strength": "solid",
+            "champion_reason": "Good.",
+        },
+    }
+
+
+def _rubric_sample_payload() -> dict:
+    from p_accept.rubric import FIVE_DIM_SUBAXES
+
+    five_dims: dict = {
+        "routing_and_regime": {
+            "evidence_paradigm": "empirical",
+            "compute_regime": "light_or_medium_compute",
+            "compute_regime_justification": "Single GPU.",
+        },
+        "forensic_trap_scan": {
+            "formula_intimidation_or_fragile_assumptions": "None.",
+            "table_stuffing_or_unfair_baselines": "None.",
+            "auto_slop_polish_illusion": "None.",
+        },
+    }
+    for dim, subkeys in FIVE_DIM_SUBAXES.items():
+        block: dict = {
+            "sub_scores": {sk: {"score": 1, "evidence": f"{sk} ok."} for sk in subkeys},
+            "total_score": len(subkeys),
+        }
+        if dim == "veto_resistance":
+            block["primary_veto_risks"] = ["None"]
+            block["summary"] = "No veto risks."
+        elif dim == "overall":
+            block["positioning_verdict"] = "Borderline_Accept"
+            block["human_pc_chair_summary"] = "Solid draft."
+        else:
+            block["summary"] = f"{dim} ok."
+        five_dims[dim] = block
+    return {
+        "novelty": {
+            "is_benchmark_paper": False,
+            "paper_core_claim": "Core claim.",
+            "human_reviewer_verdict": "Solid delta.",
+            "slop_and_polish_trap_check": {
+                "surface_rigor_vs_real_delta": "Real delta.",
+                "is_mechanical_ab_or_patchwork": False,
+                "hype_claims_debunked": "None",
+            },
+            "core_axes_preliminary": {
+                "new_problem": {"score": 2, "evidence": "New."},
+                "new_paradigm": {"score": 1, "evidence": "Mod."},
+                "insight": {"score": 2, "why_counter_intuitive_or_clever": "Clever."},
+            },
+            "analytical_channel_gate_check": {
+                "gate_a_three_axis_sum": 5,
+                "gate_a_passed": True,
+                "gate_b_is_major_research_problem": False,
+                "channel_unlocked": False,
+            },
+            "routing_mode": "strict_novelty_ruler",
+            "route_specific_axes": {
+                "new_scenario": {"score": 1, "evidence": "Scen."},
+                "new_algorithm": {"score": 1, "evidence": "Alg."},
+                "field_impact": {"score": None, "evidence": None},
+            },
+            "total_novelty_score": 7,
+            "novelty_tier": "T3_Strong_Breakthrough (7-8)",
+        },
+        "five_dimensions": five_dims,
+    }
+
+
+def _jsonl_lines(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize(
+    ("prompt_version", "payload_fn", "expected_record_field"),
+    [
+        ("v4_1", _v41_sample_payload, "v41"),
+        ("v4_ruler", _ruler_sample_payload, "ruler"),
+        ("v4_rubric", _rubric_sample_payload, "rubric"),
+        ("v3_full_veto", None, "dossier"),
+    ],
+)
+def test_resume_after_runtime_vision_fallback_hits_text_cache(
+    tmp_path: Path, prompt_version: str, payload_fn, expected_record_field: str
+) -> None:
+    img = _make_dummy_image(tmp_path / "page_m1.jpg", b"fig-bytes")
+    ckpt_path = tmp_path / "resume_ckpt.jsonl"
+    text = "# [Paper_01]\n\n## Abstract\nFallback test text."
+
+    def _make_v3() -> dict:
+        return {
+            "research_area": "ML",
+            "novelty_and_delta_audit": "Novel",
+            "methodology_and_soundness_audit": "Sound",
+            "full_evaluation_and_visual_audit": "Solid",
+            "writing_and_presentation_audit": "Clear",
+            "fatal_flaw_severity": "none",
+            "fatal_flaw_reason": "None",
+            "champion_strength": "solid",
+            "champion_reason": "Good",
+            "key_strengths": ["A"],
+            "key_weaknesses_and_gaps": ["B"],
+        }
+
+    class _RuntimeFallbackEval(BaseOfflineEvaluator):
+        provider = "openai"
+        model = "text-only-pretender"
+        supports_vision = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.image_400s = 0
+
+        def complete_json(self, system_prompt, user_prompt, **kwargs):
+            self.calls += 1
+            if kwargs.get("image_paths"):
+                self.image_400s += 1
+                self.supports_vision = False
+            parsed = payload_fn() if payload_fn is not None else _make_v3()
+            return EvalResponse(
+                model=self.model,
+                provider=self.provider,
+                raw_text="{}",
+                parsed=parsed,
+                metadata={"vision_used": False},
+            )
+
+    ckpt1 = CheckpointStore(ckpt_path)
+    ev1 = _RuntimeFallbackEval()
+    td1 = extract_dossier("p1", text, ev1, checkpoint=ckpt1, prompt_version=prompt_version, image_paths=[img])
+    assert td1.vision_used is False
+    assert ev1.calls == 1
+    assert ev1.image_400s == 1
+    assert ckpt1.is_vision_unsupported(ev1) is True
+
+    records = _jsonl_lines(ckpt_path)
+    assert any(expected_record_field in r for r in records)
+    marker_recs = [r for r in records if r.get("vision_unsupported") is True]
+    assert len(marker_recs) == 1
+    assert len(records) == 2
+
+    # Second call with a fresh evaluator that starts with supports_vision=True hits text cache directly.
+    ckpt2 = CheckpointStore(ckpt_path)
+    ev2 = _RuntimeFallbackEval()
+    assert ev2.supports_vision is True
+    td2 = extract_dossier("p1", text, ev2, checkpoint=ckpt2, prompt_version=prompt_version, image_paths=[img])
+    assert td2.vision_used is False
+    assert ev2.calls == 0
+    assert ev2.image_400s == 0
+    assert ev2.supports_vision is False
+    # Marker writes are idempotent across repeated fallback checks.
+    ckpt2.mark_vision_unsupported(ev2)
+    assert len([r for r in _jsonl_lines(ckpt_path) if r.get("vision_unsupported") is True]) == 1
+
+
+def test_no_vision_run_does_not_disable_subsequent_vision_run(tmp_path: Path) -> None:
+    img = _make_dummy_image(tmp_path / "page_m1.jpg", b"real-figure")
+    ckpt = CheckpointStore(tmp_path / "novis_then_vis.jsonl")
+    text = "# [Paper_01]\n\n## Abstract\nVision capable draft."
+
+    class _VisionCapableEval(BaseOfflineEvaluator):
+        provider = "openai"
+        model = "gpt-vision"
+        supports_vision = True
+
+        def __init__(self) -> None:
+            self.seen_images: list = []
+
+        def complete_json(self, system_prompt, user_prompt, **kwargs):
+            imgs = kwargs.get("image_paths")
+            self.seen_images.append(imgs)
+            return EvalResponse(
+                model=self.model,
+                provider=self.provider,
+                raw_text="{}",
+                parsed=_v41_sample_payload("Vision" if imgs else "Text"),
+                metadata={"vision_used": bool(imgs)},
+            )
+
+    ev1 = _VisionCapableEval()
+    td_novis = extract_dossier("p1", text, ev1, checkpoint=ckpt, prompt_version="v4_1", image_paths=None)
+    assert td_novis.vision_used is False
+    assert ev1.seen_images == [None]
+    assert ckpt.is_vision_unsupported(ev1) is False
+
+    ev2 = _VisionCapableEval()
+    td_vis = extract_dossier("p1", text, ev2, checkpoint=ckpt, prompt_version="v4_1", image_paths=[img])
+    assert td_vis.vision_used is True
+    assert ev2.seen_images == [[img]]
+    assert td_vis.dossier["prior_baseline_context"]["claimed_breakthrough_delta"] == "Vision"
+
+
+def test_stage2_reuses_stage1_evaluator_and_preserves_vision_fallback(tmp_path: Path, monkeypatch) -> None:
+    import p_accept.cli as cli_mod
+    import p_accept.oral as oral_mod
+
+    cand_pdf = _make_pdf(
+        tmp_path / "cand.pdf",
+        "Abstract\nUNIQUE_CANDIDATE_MARKER sparse transformer attention quantization hardware SRAM compiler "
+        "kernel latency throughput benchmark scaling.\n\n"
+        "1 Introduction\nUNIQUE_CANDIDATE_MARKER detailed experimental methodology and ablation study.",
+        n_pages=6,
+    )
+    distinct_topics = [
+        "kv-cache eviction token compression autoregressive generation",
+        "fp8 matrix multiplication systolic array tensor core layout",
+        "speculative decoding draft verification tree sampling",
+        "mixture of experts token routing load balancing communication",
+        "flashattention tiled softmax register pressure warp scheduling",
+        "weight-only int4 activation-aware calibration group quantization",
+        "structured 2:4 sparsity pruning fine-tuning recovery",
+        "speculative prefetching dram bank conflict memory controller",
+        "low-rank lora adapter serving multi-tenant batching",
+        "continuous batching paged attention memory fragmentation",
+    ]
+    refs_dir = tmp_path / "refs"
+    refs_dir.mkdir()
+    oral_dir = tmp_path / "oral"
+    oral_dir.mkdir()
+    for i in range(10):
+        extra = distinct_topics[i]
+        _make_pdf(refs_dir / f"ref_{i}.pdf", f"Abstract\nPeerStudy{i} {extra}.", n_pages=6)
+        _make_pdf(oral_dir / f"oral_{i}.pdf", f"Abstract\nOralStudy{i} {extra}.", n_pages=6)
+    (oral_dir / "peer_provenance.json").write_text(
+        json.dumps(
+            {
+                f"oral_{i}.pdf": {
+                    "paper_id": f"oral_{i}",
+                    "title": f"Oral Paper {i}",
+                    "tier": "award" if i < 3 else "oral",
+                    "venue": "ICLR",
+                    "year": 2025,
+                }
+                for i in range(10)
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Stage1FallbackEval(_ScriptedEnsembleEval):
+        def __init__(self) -> None:
+            super().__init__("openai", "pretend-vision", supports_vision=True, cand_wins=True, cand_rank=0)
+            self.image_400s = 0
+
+        def complete_json(self, system_prompt, user_prompt, **kwargs):
+            resp = super().complete_json(system_prompt, user_prompt, **kwargs)
+            if kwargs.get("image_paths"):
+                self.image_400s += 1
+                self.supports_vision = False
+                resp.metadata["vision_used"] = False
+            return resp
+
+    ev = _Stage1FallbackEval()
+    created: list[str] = []
+
+    def _make_eval(spec, *, reasoning_effort=None):
+        created.append(spec)
+        return ev
+
+    monkeypatch.setattr(cli_mod, "create_evaluator", _make_eval)
+    monkeypatch.setattr(oral_mod, "MIN_PEER_PAGES", 4, raising=False)
+
+    out_pdf = tmp_path / "report_stage2_fb.pdf"
+    rc = main(
+        [
+            "evaluate",
+            "--candidate",
+            str(cand_pdf),
+            "--refs-dir",
+            str(refs_dir),
+            "--oral-refs-dir",
+            str(oral_dir),
+            "--venue",
+            "ICLR",
+            "--year",
+            "2026",
+            "--k",
+            "10",
+            "--permutations",
+            "3",
+            "--token-mode",
+            "standard",
+            "--model",
+            "openai:pretend-vision",
+            "--no-cache",
+            "--no-pdf",
+            "--workers",
+            "1",
+            "--out",
+            str(out_pdf),
+        ]
+    )
+    assert rc == 0
+    assert created == ["openai:pretend-vision"]
+    assert ev.image_400s == 1
+    assert ev.supports_vision is False
+    payload = json.loads(out_pdf.with_suffix(".json").read_text(encoding="utf-8"))
+    assert payload["oral_comparison"]["status"] == "scored"
+    assert payload["protocol_audit"]["vision"] is False
+
+
+@pytest.mark.parametrize(
+    ("prompt_version", "payload_fn", "expected_record_field"),
+    [
+        ("v4_1", _v41_sample_payload, "v41"),
+        ("v4_ruler", _ruler_sample_payload, "ruler"),
+        ("v4_rubric", _rubric_sample_payload, "rubric"),
+    ],
+)
+def test_extract_dossier_writes_single_record_and_hashes_images_once(
+    tmp_path: Path, monkeypatch, prompt_version: str, payload_fn, expected_record_field: str
+) -> None:
+    img1 = _make_dummy_image(tmp_path / "page_m1.jpg", b"img-one")
+    img2 = _make_dummy_image(tmp_path / "page_m2.jpg", b"img-two")
+    ckpt_path = tmp_path / f"single_{prompt_version}.jsonl"
+    ckpt = CheckpointStore(ckpt_path)
+
+    orig_read_bytes = Path.read_bytes
+    hashed_paths: list[Path] = []
+
+    def _counting_read_bytes(self: Path) -> bytes:
+        if self in (img1, img2):
+            hashed_paths.append(self)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _counting_read_bytes)
+
+    class _SingleEval(BaseOfflineEvaluator):
+        provider = "openai"
+        model = "gpt-vision"
+        supports_vision = True
+
+        def complete_json(self, system_prompt, user_prompt, **kwargs):
+            return EvalResponse(
+                model=self.model,
+                provider=self.provider,
+                raw_text="{}",
+                parsed=payload_fn(),
+                metadata={"vision_used": True},
+            )
+
+    td = extract_dossier(
+        "p1",
+        "# [Paper_01]\n\n## Abstract\nSingle write check.",
+        _SingleEval(),
+        checkpoint=ckpt,
+        prompt_version=prompt_version,
+        image_paths=[img1, img2],
+        visibility_override={"body_truncated": True},
+    )
+    assert td.vision_used is True
+    assert td.dossier["visibility"]["body_truncated"] is True
+    # Each masked image is read/hashed exactly once (no double hashing in extract_dossier).
+    assert hashed_paths == [img1, img2]
+    records = _jsonl_lines(ckpt_path)
+    assert len(records) == 1
+    assert expected_record_field in records[0]
+    assert "dossier" not in records[0]

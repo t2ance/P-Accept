@@ -35,7 +35,7 @@ def _prepare_testable_app_module(tmp_path: Path) -> Path:
     lines = [ln for ln in lines if ln.strip() not in _BOOT_LINES]
     lines.append(
         "export { state, formatJobError, computeStagesProgressPct, "
-        "applyJobSnapshot, handleJobEvent, renderLive };"
+        "applyJobSnapshot, handleJobEvent, renderLive, runPageCheck, selectReferencePool, runPreflight };"
     )
     out = tmp_path / "app_under_test.mjs"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -138,6 +138,36 @@ process.exit(0);
         check=True,
     )
     return json.loads(proc.stdout)
+
+
+def test_page_check_tracks_pool_changes_and_ignores_stale_results(tmp_path: Path) -> None:
+    result = _run_node_harness(tmp_path, """
+state.candidate = { id: "f_draft", name: "draft.pdf", pages: 5 };
+state.uploadedRefPool = { refs_id: "f_pool", pdf_count: 10 };
+let finishOld;
+const requests = [];
+api.pageCheck = async (id, req) => {
+  requests.push(req.refs_id);
+  if (requests.length === 1) return new Promise(resolve => { finishOld = resolve; });
+  return { status: req.refs_id ? "no_limit" : "reject" };
+};
+const old = mod.runPageCheck();
+mod.selectReferencePool("local");
+await flush();
+finishOld({ status: "reject" });
+await old;
+const local = state.pageCheckResult.status;
+api.preflightCheck = async () => ({ compliant: true, page_check: { status: "reject", limit: 8, will_reject: true } });
+await mod.runPreflight();
+const limit = state.pageCheckResult.limit;
+const tone = getEl("toast").className;
+mod.selectReferencePool("preset");
+await flush();
+return { requests, local, limit, tone, preset: state.pageCheckResult.status };
+""")
+    assert result == {
+        "requests": [None, "f_pool", None], "local": "no_limit", "limit": 8, "tone": "toast error", "preset": "reject",
+    }
 
 
 def test_format_job_error_and_progress_pct_helpers(tmp_path: Path) -> None:

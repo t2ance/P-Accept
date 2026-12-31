@@ -98,6 +98,10 @@ def test_openrouter_reasoning_fallback_works_after_response_format_retry(monkeyp
     assert "response_format" not in bodies[1] and "reasoning" in bodies[1]
     assert "response_format" not in bodies[2] and "reasoning" not in bodies[2]
 
+    ev.complete_json("sys", "next paper", retries=1)
+    assert len(bodies) == 4
+    assert "response_format" not in bodies[3] and "reasoning" not in bodies[3]
+
 
 def test_cache_options_include_explicit_reasoning_effort_only():
     default_ev = OpenAICompatOfflineEvaluator(model="gpt-5", provider="openai", api_key="k")

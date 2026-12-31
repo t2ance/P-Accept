@@ -149,6 +149,7 @@ const DICT = {
     btnPreflight: "Check Protocol",
     btnStartEval: "Start Blind Evaluation",
     preflightOk: "Standard protocol ready.",
+    preflightPageReject: "The main text is too short. Starting the evaluation will produce a rejection report without calling a model.",
     preflightWarn: "Protocol or model deviation requires explicit approval.",
 
     // Amber override modal
@@ -197,6 +198,8 @@ const DICT = {
     ribbonCache: "Cache hits",
     ribbonProgress: "Progress",
     btnCancelJob: "Cancel Run",
+    btnResumeJob: "Resume from checkpoint",
+    resumeHint: "Reuses the original submission, settings and verified checkpoints. Remaining model calls may incur charges.",
     noActiveJobTitle: "No Active Evaluation",
     noActiveJobDesc: "Configure a manuscript and click Start Blind Evaluation to observe live pipeline choreography here.",
     handoffTitle: "Host Subagent Handoff Required",
@@ -439,6 +442,7 @@ const DICT = {
     btnPreflight: "校验协议",
     btnStartEval: "启动盲审评测",
     preflightOk: "标准协议校验通过。",
+    preflightPageReject: "正文页数不足。启动评审后将直接生成拒稿报告，不会调用模型。",
     preflightWarn: "检测到非标准协议或弱模型偏差，需填写书面理由。",
 
     overrideTitle: "需要协议偏差书面审批",
@@ -484,6 +488,8 @@ const DICT = {
     ribbonCache: "缓存命中",
     ribbonProgress: "进度",
     btnCancelJob: "终止运行",
+    btnResumeJob: "从检查点继续",
+    resumeHint: "使用原稿、原参数和已验证的缓存继续，后续模型调用可能产生费用。",
     noActiveJobTitle: "当前无运行中任务",
     noActiveJobDesc: "在“参数配置”中启动盲审评测后，可在此实时观测流水线进展。",
     handoffTitle: "等待宿主子代理接管",

@@ -30,6 +30,7 @@ _RE_FILE_PAGE_CHECK = re.compile(r"^/api/files/([^/]+)/page-check$")
 _RE_FILE_BLIND_PREVIEW = re.compile(r"^/api/files/([^/]+)/blind-preview$")
 _RE_JOB = re.compile(r"^/api/jobs/([^/]+)$")
 _RE_JOB_CANCEL = re.compile(r"^/api/jobs/([^/]+)/cancel$")
+_RE_JOB_RESUME = re.compile(r"^/api/jobs/([^/]+)/resume$")
 _RE_JOB_HANDOFF = re.compile(r"^/api/jobs/([^/]+)/handoff$")
 _RE_JOB_WATCH = re.compile(r"^/api/jobs/([^/]+)/watch$")
 _RE_REPORT = re.compile(r"^/api/reports/([^/]+)$")
@@ -324,6 +325,7 @@ def _handle_post_api(handler: Any, ctx: Any, path: str, qs: dict[str, list[str]]
         _read_json_body(handler)
         handler.send_json(200, {"ok": True, "status": "shutting_down"})
         ctx.shutdown_event.set()
+        ctx.broker.close_all()
         threading.Thread(target=handler.server.shutdown, daemon=True).start()
         return True
     return _handle_post_dynamic(handler, ctx, path)
@@ -331,18 +333,9 @@ def _handle_post_api(handler: Any, ctx: Any, path: str, qs: dict[str, list[str]]
 
 def _handle_post_dynamic(handler: Any, ctx: Any, path: str) -> bool:
     if m := _RE_FILE_PAGE_CHECK.match(path):
-        rec = ctx.files.get_record(_validate_id(m.group(1), "file_id"))
-        body = _read_json_body(handler)
-        venue = body.get("venue")
-        if not isinstance(venue, str) or not venue.strip():
-            raise GuiError(400, "MISSING_FIELD", "venue is required", field="venue")
-        year = body.get("year")
-        limit = body.get("main_page_limit")
-        if year is not None and (isinstance(year, bool) or not isinstance(year, int)):
-            raise GuiError(400, "INVALID_FIELD", "year must be an integer", field="year")
-        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
-            raise GuiError(400, "INVALID_FIELD", "main_page_limit must be a positive integer", field="main_page_limit")
-        handler.send_json(200, ctx.pdf.page_check(rec["path"], venue=venue.strip(), year=year, main_page_limit=limit))
+        file_id = _validate_id(m.group(1), "file_id")
+        req = EvaluationRequest.from_dict({**_read_json_body(handler), "candidate_id": file_id})
+        handler.send_json(200, ctx.preflight.page_check(req))
         return True
     if m := _RE_FILE_BLIND_PREVIEW.match(path):
         file_id = _validate_id(m.group(1), "file_id")
@@ -351,6 +344,11 @@ def _handle_post_dynamic(handler: Any, ctx: Any, path: str) -> bool:
         if isinstance(max_montages, bool) or not isinstance(max_montages, int) or not (1 <= max_montages <= 4):
             raise GuiError(400, "INVALID_FIELD", "max_montages must be in [1, 4]", field="max_montages")
         handler.send_json(200, ctx.files.generate_blind_preview(file_id, max_montages=max_montages))
+        return True
+    if m := _RE_JOB_RESUME.match(path):
+        if _read_json_body(handler):
+            raise GuiError(400, "INVALID_BODY", "Resume uses only the original job settings.")
+        handler.send_json(202, ctx.jobs.resume_stage_c(_validate_id(m.group(1), "job_id")))
         return True
     if m := _RE_JOB_CANCEL.match(path):
         _read_json_body(handler)

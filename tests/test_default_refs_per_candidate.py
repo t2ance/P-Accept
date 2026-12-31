@@ -40,8 +40,10 @@ class _Stop(Exception):
 
 def _pdf(text: str) -> bytes:
     with pymupdf.open() as doc:
-        for _ in range(8):
-            doc.new_page().insert_textbox(pymupdf.Rect(72, 72, 540, 760), (text + " ") * 6, fontsize=10)
+        for page_idx in range(8):
+            # Include page-unique text so the >=3-page repeated-header filter keeps body lines.
+            page_text = "\n".join(f"Section {page_idx + 1}.{row}: {text}" for row in range(1, 5))
+            doc.new_page().insert_textbox(pymupdf.Rect(72, 72, 540, 760), page_text, fontsize=10)
         return doc.tobytes()
 
 

@@ -22,9 +22,11 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from openai import (
+    APIConnectionError,
+    APIStatusError,
     AuthenticationError,
     BadRequestError,
     NotFoundError,
@@ -35,7 +37,10 @@ from openai import (
     UnprocessableEntityError,
 )
 
-from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore, EvalResponse, extract_json_object
+from p_accept import progress
+from p_accept.evaluators.base import (
+    BaseOfflineEvaluator, CheckpointStore, EvalResponse, ResponseSchemaError, extract_json_object,
+)
 
 REASONING_MIN_OUTPUT_TOKENS = 4096
 MAX_RETRY_OUTPUT_TOKENS = 16384
@@ -251,6 +256,23 @@ def _retry_delay_s(attempt: int, exc: Exception) -> float:
                     return min(max(parsed, sleep_s), 15.0)
     return sleep_s
 
+
+def _http_diagnostic(exc: APIStatusError) -> tuple[str, set[str]]:
+    """Report identifiers only. Free-form provider messages can echo the request."""
+    body = exc.body if isinstance(exc.body, dict) else {}
+    reason = f"HTTP {exc.status_code}"
+    tags = set()
+    for name in ("code", "type"):
+        value = body.get(name)
+        if isinstance(value, str) and re.fullmatch(r"[\w.-]{1,64}", value, re.ASCII):
+            tags.add(value)
+            reason += f" {name}={value}"
+    request_id = getattr(exc, "request_id", None)
+    if request_id and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id):
+        reason += f" (request ID {request_id})"
+    return reason, tags
+
+
 PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
@@ -420,13 +442,17 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
         schema_hint: dict[str, Any] | None = None,
         image_paths: list[str | Path] | None = None,
         retries: int = 3,
+        validate: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        stage: str | None = None,
     ) -> EvalResponse:
-        last_err: Exception | None = None
+        if retries < 1:
+            raise ValueError("retries must be positive")
         valid_imgs = [Path(p) for p in (image_paths or []) if Path(p).exists()]
         is_reasoning = _is_reasoning_model(self.model) or self.reasoning_effort is not None
         effective_max_tokens = (
             max(max_tokens, REASONING_MIN_OUTPUT_TOKENS) if is_reasoning else max_tokens
         )
+        needs_json_reminder = False
         for attempt in range(retries):
             t0 = time.perf_counter()
             finish_reason: str | None = None
@@ -437,11 +463,23 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                 supports_vision = self.supports_vision
                 send_reasoning = self._send_reasoning
             send_images = bool(valid_imgs and supports_vision)
-            sent_reasoning = False
+            reason = "Invalid completion response"
             try:
-                if send_images and valid_imgs:
+                request_user_prompt = user_prompt
+                if needs_json_reminder:
+                    request_user_prompt += (
+                        "\n\nOUTPUT FORMAT REMINDER: Return ONLY one complete valid JSON object "
+                        "using the exact schema requested in the system instructions. "
+                        "Do not return Markdown headings, code fences, or prose outside JSON. "
+                        "Keep field values concise so the full object fits the output budget."
+                    )
+                    if stage == "stage_c1":
+                        request_user_prompt += " Include a charges array with unique charge_id values."
+                    elif stage == "stage_c2":
+                        request_user_prompt += " Include a resolutions array covering each supplied charge_id exactly once."
+                if send_images:
                     user_content: str | list[dict[str, Any]] = [
-                        {"type": "text", "text": user_prompt},
+                        {"type": "text", "text": request_user_prompt},
                         *[
                             {
                                 "type": "image_url",
@@ -456,7 +494,7 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                         ],
                     ]
                 else:
-                    user_content = user_prompt
+                    user_content = request_user_prompt
 
                 kwargs: dict[str, Any] = {
                     "model": self.model,
@@ -488,14 +526,11 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                     if send_reasoning:
                         if self.reasoning_effort is not None:
                             extra_body["reasoning"] = {"effort": self.reasoning_effort}
-                            sent_reasoning = True
                         elif "gemini-3" in self.model.lower():
                             # Minimal reasoning avoids thinking-token truncation while staying fast & crisp
                             extra_body["reasoning"] = {"effort": "minimal"}
-                            sent_reasoning = True
                         elif "gpt-5" in self.model.lower():
                             extra_body["reasoning"] = {"effort": "low"}
-                            sent_reasoning = True
 
                 if extra_body:
                     kwargs["extra_body"] = extra_body
@@ -503,10 +538,20 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                 resp = self._client.chat.completions.create(**kwargs)
                 http_completed = True
                 latency = time.perf_counter() - t0
-                choice = resp.choices[0]
-                finish_reason = getattr(choice, "finish_reason", None)
-                msg = choice.message
+                if not resp.choices:
+                    reason = "No completion choices"
+                    raise ValueError(reason)
+                msg = resp.choices[0].message
+                finish_reason = getattr(resp.choices[0], "finish_reason", None)
+                if finish_reason == "content_filter" or getattr(msg, "refusal", None):
+                    raise RuntimeError("Provider declined the evaluation request")
                 raw_text = msg.content or ""
+                if finish_reason == "length":
+                    effective_max_tokens = max(
+                        effective_max_tokens, min(effective_max_tokens * 2, MAX_RETRY_OUTPUT_TOKENS),
+                    )
+                    reason = "Output truncated (finish_reason=length)"
+                    raise ValueError(reason)
                 usage = resp.usage
                 pt = int(getattr(usage, "prompt_tokens", 0) or 0)
                 ct = int(getattr(usage, "completion_tokens", 0) or 0)
@@ -521,13 +566,21 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                     )
 
                 try:
+                    reason = "Invalid JSON in model output"
                     parsed = extract_json_object(raw_text)
+                    if validate is not None:
+                        reason = "Invalid response schema"
+                        parsed = validate(parsed)
                 except ValueError:
                     if self._raw_reply_dir is not None:
                         _save_raw_reply_diagnostic(
                             self._raw_reply_dir,
                             model=self.model,
-                            reason="json_parse_error",
+                            reason=(
+                                "json_parse_error"
+                                if reason == "Invalid JSON in model output"
+                                else "schema_validation_error"
+                            ),
                             raw_text=raw_text,
                             attempt_user=attempt_user,
                         )
@@ -541,12 +594,12 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                     completion_tokens=ct,
                     latency_s=round(latency, 3),
                     offline_verified=True,
-                    metadata={"vision_used": bool(send_images and valid_imgs)},
+                    metadata={"vision_used": send_images},
                 )
-            except (AuthenticationError, PermissionDeniedError, NotFoundError):
-                raise
-            except Exception as exc:
-                last_err = exc
+            except (AuthenticationError, PermissionDeniedError, NotFoundError) as exc:
+                reason, _ = _http_diagnostic(exc)
+                raise type(exc)(reason, response=exc.response, body=None) from None
+            except (ValueError, APIStatusError, APIConnectionError) as exc:
                 if self.provider == "shim" and attempt_user is not None and not http_completed:
                     ok, quiesced, detail = _release_shim_attempt(
                         str(self._client.base_url),
@@ -558,27 +611,59 @@ class OpenAICompatOfflineEvaluator(BaseOfflineEvaluator):
                             f"Unconfirmed cancellation on shim attempt {attempt_user} "
                             f"({detail}); prior error: {exc}"
                         ) from exc
-                if isinstance(exc, ValueError) and finish_reason == "length":
-                    effective_max_tokens = max(
-                        effective_max_tokens,
-                        min(effective_max_tokens * 2, MAX_RETRY_OUTPUT_TOKENS),
+                if isinstance(exc, APIStatusError):
+                    status = exc.status_code
+                    reason, tags = _http_diagnostic(exc)
+                    if tags & {"insufficient_quota", "billing_hard_limit_reached"}:
+                        reason += " (quota exhausted)"
+                        break
+                    if tags & {"content_filter", "content_policy_violation", "context_length_exceeded"}:
+                        break
+                    if status in (400, 422):
+                        message = exc.body.get("message") if isinstance(exc.body, dict) else exc.body
+                        detail = str(message).lower()
+                        with self._state_lock:
+                            if use_response_format and ("response_format" in detail or "json_object" in detail):
+                                self.use_response_format = False
+                                needs_json_reminder = True
+                            elif send_images and any(
+                                tok in detail for tok in ("image", "vision", "multimodal", "content type")
+                            ):
+                                self.supports_vision = False
+                            elif "reasoning" in extra_body and "reasoning" in detail:
+                                self._send_reasoning = False
+                            else:
+                                break
+                    elif status not in (408, 409, 429) and status < 500:
+                        break
+                elif isinstance(exc, APIConnectionError):
+                    reason = "Connection error"
+                else:
+                    needs_json_reminder = True
+                    if isinstance(exc, ResponseSchemaError):
+                        reason = f"Invalid response schema: {exc.diagnostic}"
+                if attempt + 1 >= retries:
+                    break
+                delay = _retry_delay_s(attempt, exc)
+                note = f"{reason}. Retrying {attempt + 2}/{retries} in {delay}s."
+                print(f"[{stage or 'model'}] {note}", file=sys.stderr, flush=True)
+                if stage:
+                    progress.emit_stage(stage, "running", note)
+                time.sleep(delay)
+            except Exception as exc:
+                if self.provider == "shim" and attempt_user is not None and not http_completed:
+                    ok, quiesced, detail = _release_shim_attempt(
+                        str(self._client.base_url),
+                        self._api_key,
+                        attempt_user,
                     )
-                # Only client-side 400/422 unsupported-feature errors may degrade capabilities;
-                # never disable vision/response_format/reasoning on transient 5xx or transport errors.
-                if _is_unsupported_param_error(exc):
-                    err_str = str(exc).lower()
-                    with self._state_lock:
-                        if "response_format" in err_str or "json_object" in err_str:
-                            self.use_response_format = False
-                        if send_images and any(
-                            tok in err_str for tok in ("image", "vision", "multimodal", "content type")
-                        ):
-                            self.supports_vision = False
-                        if sent_reasoning and "reasoning" in err_str:
-                            self._send_reasoning = False
-                if attempt + 1 < retries:
-                    time.sleep(_retry_delay_s(attempt, exc))
+                    if not (ok and quiesced):
+                        raise ShimQuiesceError(
+                            f"Unconfirmed cancellation on shim attempt {attempt_user} "
+                            f"({detail}); prior error: {exc}"
+                        ) from exc
+                raise
 
         raise RuntimeError(
-            f"Offline evaluator ({self.provider}/{self.model}) failed after {retries} attempts: {last_err}"
-        ) from last_err
+            f"{stage or 'Evaluation'} ({self.provider}/{self.model}) failed after {attempt + 1} attempts: {reason}"
+        ) from None  # SDK exception bodies can include the original request.

@@ -401,3 +401,288 @@ def test_strong_accept_requires_stage2_over_50_percent() -> None:
     no_s2 = apply_stage2_strong_accept_gate(base_pos, None)
     assert no_s2["tier_index"] == 4
     assert no_s2["stage2_capped"] is False
+
+
+def _stub_peer_io(monkeypatch: pytest.MonkeyPatch, oral_mod, bodies: dict[str, str] | None = None) -> list[str]:
+    """Patch download_preset_peers, is_valid_pdf, and blind_pdf_file for offline tests."""
+    from p_accept.presets import _PEER_SIDECAR
+
+    downloaded_ids: list[str] = []
+
+    def _fake_download(preset, matches, k, cache_dir, **kwargs):
+        cache_dir = Path(cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        prov_path = cache_dir / _PEER_SIDECAR
+        prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.exists() else {}
+        paths = []
+        for m in matches[:k]:
+            pid = str(m["id"])
+            fname = f"ref_{pid.replace('/', '_')}.pdf"
+            p = cache_dir / fname
+            p.write_bytes(f"%PDF-1.4\n%{fname}\n".encode("utf-8"))
+            paths.append(p)
+            downloaded_ids.append(pid)
+            prov[fname] = {
+                "paper_id": pid,
+                "title": m["title"],
+                "tier": m["tier"],
+                "award_name": m.get("award_name", ""),
+                "venue": preset["venue"],
+                "year": preset["year"],
+                "source_type": "official_pdf",
+            }
+        prov_path.write_text(json.dumps(prov), encoding="utf-8")
+        return {"pdf_paths": paths, "downloaded": len(paths)}
+
+    def _fake_blind(path: Path, venue: str = "", label: str = "oral", **kwargs):
+        prov = json.loads((path.parent / _PEER_SIDECAR).read_text(encoding="utf-8"))
+        meta = prov[path.name]
+        pid = str(meta["paper_id"])
+        title = meta["title"]
+        text = (bodies or {}).get(pid) or f"{title}. Neural scaling, attention, and benchmark evaluation. " * 20
+        return RawPaper(
+            paper_id=pid,
+            title=title,
+            abstract=text[:400],
+            raw_text=text,
+            metadata={"page_count": 12},
+            source_path=str(path),
+            label=label,
+        )
+
+    monkeypatch.setattr(oral_mod, "download_preset_peers", _fake_download)
+    monkeypatch.setattr(oral_mod, "is_valid_pdf", lambda b, min_pages=1: True)
+    monkeypatch.setattr(oral_mod, "blind_pdf_file", _fake_blind)
+    return downloaded_ids
+
+
+_WORDS = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa")
+
+
+def _make_peer_rec(pid: str, title: str, tier: str, award_name: str = "") -> dict:
+    return {"id": pid, "title": title, "tier": tier, "award_name": award_name}
+
+
+def test_partial_target_oral_matches_preserved_and_topped_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fallback preserves matched target-venue Orals, drops duplicates from award expansion, and caps top-ups."""
+    from p_accept import oral as oral_mod
+
+    cand = RawPaper(
+        paper_id="cand_partial",
+        title="Sparse Attention Mechanisms for Long-Context Reasoning",
+        abstract="Sparse attention and long-context reasoning benchmarks for transformers.",
+        raw_text="Sparse attention and long-context reasoning benchmarks for transformers. " * 20,
+    )
+    bodies = {
+        "or_1": "Unrelated astronomy catalog spectra redshift surveys photometry galaxy. " * 20,
+        "or_2": "Protein folding crystallography helix structural biology membrane. " * 20,
+        **{
+            f"main_{i}": f"Sparse attention long-context reasoning transformers benchmark {_WORDS[i]}. " * 20
+            for i in range(1, 10)
+        },
+    }
+    downloaded_ids = _stub_peer_io(monkeypatch, oral_mod, bodies=bodies)
+    main_min_required: list[int] = []
+    catalog = {
+        ("TESTV", 2025, frozenset({"award"})): [
+            _make_peer_rec(f"aw25_{i}", f"Compiler Loop Scheduling {_WORDS[i].title()}", "award", "Best Paper")
+            for i in range(1, 4)
+        ],
+        ("TESTV", 2024, frozenset({"award"})): [
+            _make_peer_rec("aw24_1", "Distributed Consensus Quorum Recovery", "award", "Best Paper"),
+            _make_peer_rec("aw24_2", "Homomorphic Lattice Key Switching", "award", "Best Paper"),
+        ],
+        ("TESTV", 2025, frozenset({"oral"})): [
+            _make_peer_rec("or_1", "Extragalactic Redshift Catalog Photometry", "oral"),
+            _make_peer_rec("or_2", "Membrane Protein Crystallography Refinement", "oral"),
+            _make_peer_rec("aw24_1", "Distributed Consensus Quorum Recovery", "oral"),
+        ],
+        ("TESTV", 2025, frozenset({"oral", "spotlight"})): [
+            _make_peer_rec("or_1", "Extragalactic Redshift Catalog Photometry", "oral"),
+            _make_peer_rec("or_2", "Membrane Protein Crystallography Refinement", "oral"),
+            _make_peer_rec("aw24_1", "Distributed Consensus Quorum Recovery", "oral"),
+        ],
+        ("TESTV", 2025, oral_mod.MAIN_TIERS): [
+            _make_peer_rec(f"main_{i}", f"Recurrent Sequence Modeling {_WORDS[i].title()} Variants", "main")
+            for i in range(1, 10)
+        ],
+    }
+
+    def _fake_search(candidate, venue, *, ref_year, allowed_tiers=None, min_required=10, **kwargs):
+        if allowed_tiers == oral_mod.MAIN_TIERS:
+            main_min_required.append(min_required)
+        key = (venue, ref_year, allowed_tiers)
+        rows = catalog.get(key, [])
+        if not rows:
+            return None, [], allowed_tiers or frozenset()
+        return {"venue": venue, "year": ref_year}, rows, allowed_tiers or frozenset()
+
+    monkeypatch.setattr(oral_mod, "search_oral_peers", _fake_search)
+    audit, cohort_tier = oral_mod.oral_references(
+        cand, [], venue="TESTV", year=2025, directory=tmp_path / "partial", fetch=True, k=10, award_quota=3
+    )
+
+    ids = [r.paper_id for r in audit.valid_refs]
+    assert len(ids) == 10
+    assert len(set(ids)) == 10
+    assert "or_1" in ids and "or_2" in ids
+    assert [r.label for r in audit.valid_refs].count("award") == 5
+    assert [r.label for r in audit.valid_refs].count("oral") == 2
+    assert [r.label for r in audit.valid_refs].count("main") == 3
+    assert main_min_required == [3]
+    assert downloaded_ids.count("or_1") == 1 and downloaded_ids.count("or_2") == 1
+    assert cohort_tier == "top_tier"
+
+
+def test_target_oral_matches_fill_expanded_need_without_sister_or_main_queries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When award expansion shrinks need_other below matched target Orals, skip sister and main tiers."""
+    from p_accept import oral as oral_mod
+
+    cand = RawPaper(
+        paper_id="cand_fill",
+        title="Efficient Diffusion Sampling via Predictor Corrector Solvers",
+        abstract="Diffusion sampling, score matching, and solver convergence analysis.",
+        raw_text="Diffusion sampling, score matching, and solver convergence analysis. " * 20,
+    )
+    downloaded_ids = _stub_peer_io(monkeypatch, oral_mod)
+    queried: list[tuple[str, frozenset[str] | None]] = []
+    award_titles_25 = (
+        "Stochastic Gradient Preconditioning Geometry",
+        "Graph Spectral Filtering Stability",
+        "Variational Posterior Collapse Diagnostics",
+    )
+    award_titles_24 = (
+        "Contrastive Representation Mutual Information",
+        "Adversarial Margin Generalization Bounds",
+        "Hierarchical Policy Exploration Curricula",
+    )
+    oral_titles = (
+        "Langevin Dynamics Discretization Error",
+        "Normalizing Flow Invertible Jacobians",
+        "Riemannian Geodesic Transport Maps",
+        "Energy Landscape Saddle Avoidance",
+        "Bayesian Quadrature Kernel Embeddings",
+    )
+    catalog = {
+        ("ICLR", 2025, frozenset({"award"})): [
+            _make_peer_rec(f"aw25_{i}", title, "award", "Best Paper")
+            for i, title in enumerate(award_titles_25, 1)
+        ],
+        ("ICLR", 2024, frozenset({"award"})): [
+            _make_peer_rec(f"aw24_{i}", title, "award", "Best Paper")
+            for i, title in enumerate(award_titles_24, 1)
+        ],
+        ("ICLR", 2025, frozenset({"oral"})): [
+            _make_peer_rec(f"or_{i}", title, "oral") for i, title in enumerate(oral_titles, 1)
+        ],
+        ("ICLR", 2025, frozenset({"oral", "spotlight"})): [
+            _make_peer_rec(f"or_{i}", title, "oral") for i, title in enumerate(oral_titles, 1)
+        ],
+    }
+
+    def _fake_search(candidate, venue, *, ref_year, allowed_tiers=None, **kwargs):
+        queried.append((venue, allowed_tiers))
+        rows = catalog.get((venue, ref_year, allowed_tiers), [])
+        if not rows:
+            return None, [], allowed_tiers or frozenset()
+        return {"venue": venue, "year": ref_year}, rows, allowed_tiers or frozenset()
+
+    monkeypatch.setattr(oral_mod, "search_oral_peers", _fake_search)
+    audit, cohort_tier = oral_mod.oral_references(
+        cand, [], venue="ICLR", year=2025, directory=tmp_path / "fill", fetch=True, k=10, award_quota=3
+    )
+
+    assert len(audit.valid_refs) == 10
+    assert [r.label for r in audit.valid_refs].count("award") == 6
+    assert [r.label for r in audit.valid_refs].count("oral") == 4
+    assert all((v == "ICLR" or tiers == AWARD_TIERS) for v, tiers in queried)
+    assert all(tiers != oral_mod.MAIN_TIERS for _, tiers in queried)
+    assert len(downloaded_ids) == len(set(downloaded_ids))
+    assert cohort_tier == "award_and_oral"
+
+
+def test_award_relevance_gate_strips_same_field_relevance_issue(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Off-topic award anchors must not leave a stale 'same-field relevance check' issue when Orals pass."""
+    from p_accept import oral as oral_mod
+    from p_accept.presets import _PEER_SIDECAR
+    from p_accept.protocol import audit_reference_pool
+
+    peer_dir = tmp_path / "local_oral"
+    peer_dir.mkdir()
+    cand_text = "Quantum error correction surface codes stabilizer syndrome decoding threshold fault tolerance. " * 25
+    cand = RawPaper(
+        paper_id="cand_qec",
+        title="Quantum Error Correction with Surface Codes",
+        abstract=cand_text[:300],
+        raw_text=cand_text,
+    )
+    bodies: dict[str, str] = {}
+    prov: dict[str, dict] = {}
+    offtopic_titles = (
+        "Agricultural Irrigation Scheduling Systems",
+        "Estuarine Sediment Transport Modeling",
+        "Glacial Moraine Radiocarbon Dating",
+        "Benthic Mollusk Biodiversity Surveys",
+        "Alpine Conifer Canopy Transpiration",
+    )
+    for i, title in enumerate(offtopic_titles, 1):
+        aw_id = f"aw_{i}"
+        fname = f"{aw_id}.pdf"
+        (peer_dir / fname).write_bytes(f"%PDF-1.4\n%{fname}\n".encode("utf-8"))
+        bodies[aw_id] = (
+            f"{title} soil moisture crop yield forecasting harvest cultivar "
+            "agronomy fertilizer watershed rainfall. " * 20
+        )
+        prov[fname] = {
+            "paper_id": aw_id,
+            "title": title,
+            "tier": "award",
+            "award_name": "Best Paper",
+            "venue": "ICLR",
+            "year": 2025,
+            "source_type": "official_pdf",
+        }
+    oral_titles = (
+        "Surface Lattice Stabilizer Decoding",
+        "Fault Tolerant Syndrome Measurement",
+        "Topological Threshold Noise Analysis",
+        "Superconducting Qubit Parity Checks",
+        "Planar Logical Gate Compilation",
+    )
+    for i, title in enumerate(oral_titles, 1):
+        or_id = f"or_{i}"
+        fname = f"{or_id}.pdf"
+        (peer_dir / fname).write_bytes(f"%PDF-1.4\n%{fname}\n".encode("utf-8"))
+        bodies[or_id] = (
+            f"{title} quantum error correction surface codes stabilizer syndrome decoding "
+            "fault tolerance threshold. " * 20
+        )
+        prov[fname] = {
+            "paper_id": or_id,
+            "title": title,
+            "tier": "oral",
+            "venue": "ICLR",
+            "year": 2025,
+            "source_type": "official_pdf",
+        }
+    (peer_dir / _PEER_SIDECAR).write_text(json.dumps(prov), encoding="utf-8")
+    _stub_peer_io(monkeypatch, oral_mod, bodies=bodies)
+
+    audit, cohort_tier = oral_mod.oral_references(
+        cand, [], venue="ICLR", year=2025, directory=peer_dir, fetch=False, k=10, award_quota=3
+    )
+
+    assert cohort_tier == "award_and_oral"
+    assert len(audit.valid_refs) == 10
+    raw_combined = audit_reference_pool(cand, audit.valid_refs, required_k=10, min_pages=5, peer_provenance=prov)
+    assert raw_combined.low_relevance is True
+    assert any("same-field relevance check" in iss.lower() for iss in raw_combined.issues)
+    assert audit.low_relevance is False
+    assert not any("same-field relevance check" in iss.lower() for iss in audit.issues)
+    assert not any("topic similarity" in iss.lower() for iss in audit.issues)

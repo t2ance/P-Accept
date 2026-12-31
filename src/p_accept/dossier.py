@@ -15,7 +15,7 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore
+from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore, effective_vision_support
 from p_accept.rubric import (
     RUBRIC_PROMPT_VERSION,
     RULER_PROMPT_VERSION,
@@ -23,9 +23,6 @@ from p_accept.rubric import (
     evaluate_paper_rubric,
     evaluate_paper_ruler,
     evaluate_paper_v41,
-    rubric_prompt_digest,
-    ruler_prompt_digest,
-    v41_prompt_digest,
     validate_ruler_dossier_payload,
     validate_ruler_stage_a_payload,
     validate_v41_dossier_payload,
@@ -780,7 +777,59 @@ def extract_dossier(
             if any("cand" in pt or "ref_" in pt for pt in parts_l):
                 raise ValueError(f"Blinding violation: role-revealing image path reached Stage A: {ip}")
 
-    eval_supports_vision = bool(getattr(evaluator, "supports_vision", True))
+    # Dispatch v4_1/v4_ruler/v4_rubric before hashing images or touching dossier_v2
+    # so image bytes are hashed once and only one checkpoint record is written.
+    if prompt_version in (V41_PROMPT_VERSION, RULER_PROMPT_VERSION, RUBRIC_PROMPT_VERSION):
+        if prompt_version == V41_PROMPT_VERSION:
+            res = evaluate_paper_v41(
+                paper_key,
+                neutral_text,
+                evaluator,
+                checkpoint=checkpoint,
+                image_paths=image_paths,
+                visibility_override=visibility_override,
+            )
+        elif prompt_version == RULER_PROMPT_VERSION:
+            res = evaluate_paper_ruler(
+                paper_key,
+                neutral_text,
+                evaluator,
+                checkpoint=checkpoint,
+                image_paths=image_paths,
+            )
+        else:
+            res = evaluate_paper_rubric(
+                paper_key,
+                neutral_text,
+                evaluator,
+                checkpoint=checkpoint,
+                image_paths=image_paths,
+            )
+        model_label = f"{evaluator.provider}:{evaluator.model}"
+        if res is None:
+            pending_vis = bool(
+                image_paths
+                and effective_vision_support(evaluator, checkpoint)
+                and any(Path(p).exists() for p in image_paths)
+            )
+            return TechnicalDossier(paper_key=paper_key, model=model_label, dossier={}, vision_used=pending_vis)
+        dossier_data = dict(res["dossier"])
+        if visibility_override and dossier_data and prompt_version != V41_PROMPT_VERSION:
+            merged_vis = dict(dossier_data.get("visibility") or {})
+            merged_vis.update(visibility_override)
+            dossier_data["visibility"] = merged_vis
+        usage = res.get("usage") or {}
+        return TechnicalDossier(
+            paper_key=paper_key,
+            model=str(res.get("model") or model_label),
+            dossier=dossier_data,
+            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+            completion_tokens=int(usage.get("completion_tokens", 0)),
+            latency_s=float(usage.get("latency_s", 0.0)),
+            vision_used=bool(usage.get("vision_used", False)),
+        )
+
+    eval_supports_vision = effective_vision_support(evaluator, checkpoint)
     eff_images: list[str | Path] | None = (
         [p for p in image_paths if Path(p).exists()]
         if (image_paths and eval_supports_vision)
@@ -791,14 +840,7 @@ def extract_dossier(
     # images themselves so figure-only revisions cannot hit legacy "visN" entries.
     image_hashes = [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in (eff_images or [])]
     text_sha = hashlib.sha256(neutral_text.encode("utf-8")).hexdigest()[:16]
-    if prompt_version == RULER_PROMPT_VERSION:
-        prompt_tag = f"{prompt_version}:{ruler_prompt_digest('ruler_stage_a_system', 'ruler_stage_a_user')}"
-    elif prompt_version == V41_PROMPT_VERSION:
-        prompt_tag = f"{prompt_version}:{v41_prompt_digest('v41_stage_a_system', 'v41_stage_a_user')}"
-    elif prompt_version == RUBRIC_PROMPT_VERSION:
-        prompt_tag = f"{prompt_version}:{rubric_prompt_digest()}"
-    else:
-        prompt_tag = prompt_version
+    prompt_tag = prompt_version
     cache_key = CheckpointStore.make_key(
         "dossier_v2",
         prompt_tag,
@@ -817,11 +859,7 @@ def extract_dossier(
             cache_valid = True
             if strict:
                 try:
-                    if prompt_version == RULER_PROMPT_VERSION:
-                        cached_dossier = validate_ruler_dossier_payload(cached_dossier)
-                    elif prompt_version == V41_PROMPT_VERSION:
-                        cached_dossier = validate_v41_dossier_payload(cached_dossier)
-                    elif prompt_version in (RUBRIC_PROMPT_VERSION, "v3_full_veto"):
+                    if prompt_version == "v3_full_veto":
                         cached_dossier = validate_dossier_payload(cached_dossier, prompt_version=prompt_version)
                     else:
                         area = cached_dossier.get("research_area")
@@ -838,130 +876,6 @@ def extract_dossier(
                     latency_s=float(cached.get("latency_s", 0.0)),
                     vision_used=bool(cached.get("vision_used", use_vision)),
                 )
-
-    if prompt_version == V41_PROMPT_VERSION:
-        v41_res = evaluate_paper_v41(
-            paper_key,
-            neutral_text,
-            evaluator,
-            checkpoint=checkpoint,
-            image_paths=eff_images,
-            visibility_override=visibility_override,
-        )
-        if v41_res is None:
-            return TechnicalDossier(
-                paper_key=paper_key,
-                model=f"{evaluator.provider}:{evaluator.model}",
-                dossier={},
-                vision_used=use_vision,
-            )
-        usage = v41_res.get("usage") or {}
-        actual_vision = bool(usage.get("vision_used", False))
-        td = TechnicalDossier(
-            paper_key=paper_key,
-            model=str(v41_res.get("model") or f"{evaluator.provider}:{evaluator.model}"),
-            dossier=dict(v41_res["dossier"]),
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
-            latency_s=float(usage.get("latency_s", 0.0)),
-            vision_used=actual_vision,
-        )
-        if checkpoint is not None:
-            save_ck = (
-                CheckpointStore.make_key(
-                    "dossier_v2",
-                    prompt_tag,
-                    "txt",
-                    *CheckpointStore.evaluator_key_parts(evaluator),
-                    text_sha,
-                )
-                if (use_vision and not actual_vision)
-                else cache_key
-            )
-            checkpoint.put(save_ck, td.to_dict())
-        return td
-
-    if prompt_version == RULER_PROMPT_VERSION:
-        ruler_res = evaluate_paper_ruler(
-            paper_key,
-            neutral_text,
-            evaluator,
-            checkpoint=checkpoint,
-            image_paths=eff_images,
-        )
-        if ruler_res is None:
-            return TechnicalDossier(
-                paper_key=paper_key,
-                model=f"{evaluator.provider}:{evaluator.model}",
-                dossier={},
-                vision_used=use_vision,
-            )
-        usage = ruler_res.get("usage") or {}
-        actual_vision = bool(usage.get("vision_used", False))
-        td = TechnicalDossier(
-            paper_key=paper_key,
-            model=str(ruler_res.get("model") or f"{evaluator.provider}:{evaluator.model}"),
-            dossier=dict(ruler_res["dossier"]),
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
-            latency_s=float(usage.get("latency_s", 0.0)),
-            vision_used=actual_vision,
-        )
-        if checkpoint is not None:
-            save_ck = (
-                CheckpointStore.make_key(
-                    "dossier_v2",
-                    prompt_tag,
-                    "txt",
-                    *CheckpointStore.evaluator_key_parts(evaluator),
-                    text_sha,
-                )
-                if (use_vision and not actual_vision)
-                else cache_key
-            )
-            checkpoint.put(save_ck, td.to_dict())
-        return td
-
-    if prompt_version == RUBRIC_PROMPT_VERSION:
-        rubric_res = evaluate_paper_rubric(
-            paper_key,
-            neutral_text,
-            evaluator,
-            checkpoint=checkpoint,
-            image_paths=eff_images,
-        )
-        if rubric_res is None:
-            return TechnicalDossier(
-                paper_key=paper_key,
-                model=f"{evaluator.provider}:{evaluator.model}",
-                dossier={},
-                vision_used=use_vision,
-            )
-        usage = rubric_res.get("usage") or {}
-        actual_vision = bool(usage.get("vision_used", False))
-        td = TechnicalDossier(
-            paper_key=paper_key,
-            model=str(rubric_res.get("model") or f"{evaluator.provider}:{evaluator.model}"),
-            dossier=dict(rubric_res["dossier"]),
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
-            latency_s=float(usage.get("latency_s", 0.0)),
-            vision_used=actual_vision,
-        )
-        if checkpoint is not None:
-            save_ck = (
-                CheckpointStore.make_key(
-                    "dossier_v2",
-                    prompt_tag,
-                    "txt",
-                    *CheckpointStore.evaluator_key_parts(evaluator),
-                    text_sha,
-                )
-                if (use_vision and not actual_vision)
-                else cache_key
-            )
-            checkpoint.put(save_ck, td.to_dict())
-        return td
 
     if prompt_version == "v3_full_veto":
         vision_note = (
@@ -1023,10 +937,11 @@ def extract_dossier(
     if last_err is not None:
         raise ValueError(f"Stage A dossier for {paper_key} failed schema validation: {last_err}") from last_err
     actual_vision = bool(use_vision and resp.metadata.get("vision_used", True))
-    if use_vision and not actual_vision:
+    fallback_to_text = use_vision and not actual_vision
+    if fallback_to_text:
         cache_key = CheckpointStore.make_key(
             "dossier_v2",
-            prompt_version,
+            prompt_tag,
             "txt",
             *CheckpointStore.evaluator_key_parts(evaluator),
             text_sha,
@@ -1053,4 +968,6 @@ def extract_dossier(
     )
     if checkpoint is not None:
         checkpoint.put(cache_key, td.to_dict())
+        if fallback_to_text:
+            checkpoint.mark_vision_unsupported(evaluator)
     return td

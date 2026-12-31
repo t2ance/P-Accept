@@ -497,6 +497,76 @@ def test_preflight_standard_nonstandard_and_weak_model_gate(gui_env: dict[str, A
     assert weak_ok["requires_weak_override"] is False
 
 
+def test_page_checks_match_evaluate_with_local_and_preset_pools(gui_env, monkeypatch):
+    from p_accept import cli
+    from p_accept.gui.contracts import EvaluationRequest
+    from p_accept.gui.jobs import _make_job_paths
+    from p_accept.gui.runner import build_evaluate_argv
+
+    client = gui_env["client"]
+    files = gui_env["ctx"].files
+    cand_id = gui_env["ctx"].prefill["candidate_id"]  # 5 main-body pages + references
+    refs = gui_env["cwd"] / "refs"
+    refs.mkdir()
+    local = {"refs_id": files.register_path(refs, role="refs_dir")["id"]}
+    monkeypatch.setattr(cli, "suggest_same_field_papers", lambda *a, **kw: [])
+    monkeypatch.setattr(cli, "fetch_venue_references", lambda **kw: pytest.fail("unexpected download"))
+
+    def check(options, limit, status):
+        fields = {"venue": "ICML", "year": 2026, **options}
+        request = {"candidate_id": cand_id, "model": "codex:gpt-6.2-sol", **fields}
+        code, page = client.post_json(f"/api/files/{cand_id}/page-check", fields)
+        assert code == 200
+        code, preflight = client.post_json("/api/preflight-check", request)
+        assert code == 200 and page == preflight["page_check"]
+        assert page["limit"] == preflight["venue_info"]["main_body_page_limit"] == limit
+        assert page["main_body_pages"] == 5 and page["status"] == status
+
+        paths = _make_job_paths(gui_env["workspace"] / status)
+        argv = build_evaluate_argv(EvaluationRequest.from_dict(request), files=files, job_paths=paths)
+        # A page rejection writes a report. Otherwise the empty local pool stops the run.
+        rc = cli.main([*argv, "--no-pdf"])
+        assert page["will_reject"] is (status == "reject")
+        if page["will_reject"]:
+            assert rc == 0
+            result = json.loads(paths["report_json"].read_text(encoding="utf-8"))["calibration"]
+            assert result["page_limit_rejected"] and result["main_body_page_limit"] == limit
+        else:
+            assert rc == 2 and not paths["report_json"].exists()
+
+    check({}, 8, "reject")
+    check(local, None, "no_limit")
+    check({**local, "ref_venue": "ICLR", "ref_year": 2025}, 8, "reject")
+    cli._pin_venue_page_limit(refs, "ICML", 2025, 7)
+    check(local, 7, "ok")  # exactly limit - 2
+    check({**local, "main_page_limit": 9}, 9, "reject")
+    cli._pin_venue_page_limit(refs, "ICML", 2027, 10)
+    check(local, None, "no_limit")
+
+
+def test_page_check_ignores_running_header_like_evaluate(gui_env):
+    from p_accept.cli import _load_candidate
+
+    path = gui_env["cwd"] / "header.pdf"
+    with pymupdf.open() as doc:
+        for i in range(6):
+            page = doc.new_page()
+            if i == 4:
+                page.insert_text((70, 30), "References")
+            page.insert_text((72, 110), f"Section {i + 1}. We evaluate a separate dataset and discuss the evidence in detail.")
+        doc.save(path)
+    rec = gui_env["ctx"].files.register_path(path, role="candidate")
+    code, page = gui_env["client"].post_json(f"/api/files/{rec['id']}/page-check", {"venue": "ICML", "year": 2026})
+    assert code == 200
+    assert page["main_body_pages"] == rec["main_body_pages"] == _load_candidate(path).metadata["main_body_pages"] == 6
+    assert page["status"] == "ok" and not page["will_reject"]
+
+    # The same registered path may be replaced with a revised draft.
+    _make_academic_pdf(gui_env["cwd"] / "revision.pdf", pages=6).replace(path)
+    code, page = gui_env["client"].post_json(f"/api/files/{rec['id']}/page-check", {"venue": "ICML", "year": 2026})
+    assert code == 200 and page["main_body_pages"] == 5 and page["will_reject"]
+
+
 def test_peers_search_page_check_and_blind_preview(gui_env: dict[str, Any]) -> None:
     client: _GuiClient = gui_env["client"]
     _, cfg = client.get_json("/api/config")
@@ -541,6 +611,48 @@ def test_peers_search_page_check_and_blind_preview(gui_env: dict[str, Any]) -> N
 # ---------------------------------------------------------------------------
 # 3. PDF Upload, Range Streaming, Page Rendering & LRU Cache Bounds
 # ---------------------------------------------------------------------------
+
+
+def test_upload_preserves_unicode_names_and_validates_suffix_before_truncation(gui_env: dict[str, Any]) -> None:
+    client = gui_env["client"]
+    for name, expected in (("初稿.md", "初稿.md"), ("x" * 160 + ".md", "x" * 137 + ".md")):
+        body = "# 论文草稿".encode()
+        status, _, data = client.request("POST", "/api/files/upload?" + urlencode({"filename": name}), body=body)
+        assert status == 201
+        rec = json.loads(data)
+        assert rec["name"] == expected
+        assert rec["ext"] == ".md"
+        assert client.request("GET", f"/api/files/{rec['id']}/content")[2] == body
+
+    # Truncating the stem must never turn an unsupported final extension into an allowed one.
+    query = urlencode({"filename": "x" * 136 + ".pdf.exe"})
+    assert client.request("POST", "/api/files/upload?" + query, body=b"invalid")[0] == 415
+
+
+def test_reference_uploads_do_not_overwrite_colliding_names(gui_env: dict[str, Any]) -> None:
+    client = gui_env["client"]
+    pool_id = ""
+    uploads = {}
+    for i, name in enumerate(("ICML论文一.pdf", "ICML论文二.pdf", "参考.PDF", "参考.PDF"), 1):
+        raw = _make_academic_pdf(gui_env["tmp_path"] / f"paper{i}.pdf", title=f"Paper {i}").read_bytes()
+        query = urlencode({"filename": name, "role": "ref", "pool_id": pool_id})
+        status, _, data = client.request("POST", "/api/files/upload?" + query, body=raw)
+        assert status == 201
+        result = json.loads(data)
+        pool_id = result["pool_id"]
+        assert result["pdf_count"] == i
+        assert result["file"]["name"] == Path(name).with_suffix(".pdf").name
+        uploads[result["file"]["id"]] = raw
+
+    # Retrying the same upload must not inflate the pool.
+    status, _, data = client.request("POST", "/api/files/upload?" + query, body=raw)
+    assert status == 201
+    retry = json.loads(data)
+    assert retry["pdf_count"] == 4
+    assert retry["file"]["id"] == result["file"]["id"]
+    assert len(uploads) == 4
+    for file_id, raw in uploads.items():
+        assert client.request("GET", f"/api/files/{file_id}/content")[2] == raw
 
 
 def test_upload_range_stream_page_render_and_lru_bounds(gui_env: dict[str, Any]) -> None:
@@ -731,6 +843,56 @@ def test_icml_peer_selector_keeps_icml_calibration(gui_env):
     # Invalid / non-existent preset catalogs still return 400.
     assert client.post_json("/api/preflight-check", {**req, "ref_year": 2020})[0] == 400
     assert client.post_json("/api/peers/search", {**req, "ref_venue": "NONEXISTENT_CONF"})[0] == 400
+
+
+def test_resume_after_fast_stage_c_failure(gui_env, monkeypatch):
+    from p_accept.gui.runner import SubprocessRunner
+
+    client = gui_env["client"]
+    _, cfg = client.get_json("/api/config")
+    req = {"candidate_id": cfg["prefill"]["candidate_id"], "venue": "ICLR", "year": 2027,
+           "token_mode": "save", "model": "custom:gpt-6.3-astra"}
+    paths = []
+
+    def fake_start(runner):
+        args = runner._cmd
+        path = Path(args[args.index("--checkpoint") + 1])
+        paths.append(path)
+        if "--resume-stage-c" not in args:
+            path.write_bytes(b'{"cache_key":"original"}\n')
+            # A fast error may arrive before the watcher's next progress poll.
+            runner._progress_file.write_text(
+                '{"stage":"stage_c1","state":"completed"}\n'
+                '{"stage":"stage_c2","state":"failed"}\n'
+                '{"stage":"stage_c1","state":"running","message":"Other worker retrying"}\n', encoding="utf8",
+            )
+            runner._on_exit(1, "HTTP 400")
+        else:
+            assert path.read_bytes() == paths[0].read_bytes()
+            assert args[args.index("--model") + 1] == req["model"]
+            with path.open("ab") as stream:
+                stream.write(b'{"cache_key":"new"}\n')
+            out = Path(args[args.index("--out") + 1]).with_suffix(".json")
+            out.write_bytes(EXAMPLE_CLM.read_bytes())
+            runner._on_exit(0, "")
+
+    monkeypatch.setattr(SubprocessRunner, "start", fake_start)
+    status, job = client.post_json("/api/jobs", req)
+    assert status == 202
+    path = "/api/jobs/" + job["job_id"]
+    _, failed = client.get_json(path)
+    assert failed["current_stage"] == "stage_c2" and failed["can_resume"]
+    assert client.post_json(path + "/resume", {"model": "other"})[0] == 400
+    assert client.post_json(path + "/resume", {}, include_csrf=False)[0] == 403
+    status, resumed = client.post_json(path + "/resume", {})
+    assert status == 202 and resumed["job_id"] != job["job_id"]
+    new_path = "/api/jobs/" + resumed["job_id"]
+    _, success = client.get_json(new_path)
+    assert success["state"] == "succeeded" and success["report_id"]
+    assert paths[0] != paths[1]
+    assert paths[0].read_bytes() == b'{"cache_key":"original"}\n'
+    assert client.post_json(path + "/resume", {})[0] == 409
+    assert client.post_json(new_path + "/resume", {})[0] == 409
 
 
 def test_job_subprocess_sse_replay_and_cancel(gui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1412,3 +1574,236 @@ def test_handle_cache_count_publishes_cache_hits_and_progress_pct(tmp_path: Path
     assert mgr.get_job(job_id)["cache_hits"] == 7
     missing_events, _ = broker.history("job_missing", since_seq=0)
     assert missing_events == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Spawn Failure Recovery, Cancel Races, Windows Fallback & SSE Shutdown
+# ---------------------------------------------------------------------------
+
+
+def test_start_evaluation_spawn_oserror_marks_failed_and_unlocks(
+    gui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spawn OSError must fail the job, stop watcher, raise 500 JOB_START_FAILED, and unlock 409."""
+    from p_accept.gui.contracts import EvaluationRequest, GuiError
+    from p_accept.gui.watcher import JobWatcher
+
+    ctx = gui_env["ctx"]
+    _, cfg = gui_env["client"].get_json("/api/config")
+    cand_id = cfg["prefill"]["candidate_id"]
+    req = EvaluationRequest.from_dict({
+        "candidate_id": cand_id,
+        "venue": "ICLR",
+        "year": 2027,
+        "token_mode": "save",
+        "model": "claude-cli:opus",
+    })
+
+    watcher_stops: list[str] = []
+    real_stop = JobWatcher.stop
+
+    def _recording_stop(self: JobWatcher) -> None:
+        watcher_stops.append("stopped")
+        real_stop(self)
+
+    monkeypatch.setattr(JobWatcher, "stop", _recording_stop)
+
+    def _boom_popen(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("exec format error")
+
+    monkeypatch.setattr(subprocess, "Popen", _boom_popen)
+
+    with pytest.raises(GuiError) as exc_info:
+        ctx.jobs.start_evaluation(req)
+    assert exc_info.value.status == 500
+    assert exc_info.value.code == "JOB_START_FAILED"
+    assert watcher_stops, "expected watcher.stop() to be called on spawn failure"
+
+    jobs = ctx.jobs.list_jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "failed"
+    assert jobs[0]["error"]["code"] == "JOB_START_FAILED"
+
+    # Subsequent start_evaluation must NOT be blocked by 409 JOB_ALREADY_RUNNING.
+    fake_proc = _FakeProc(returncode=0)
+
+    def _ok_popen(*args: Any, **kwargs: Any) -> Any:
+        return fake_proc
+
+    monkeypatch.setattr(subprocess, "Popen", _ok_popen)
+    started = ctx.jobs.start_evaluation(req)
+    assert started["state"] == "running"
+    assert started["job_id"] != jobs[0]["job_id"]
+    ctx.jobs.cancel_job(started["job_id"])
+
+
+class _FakeProc:
+    """Minimal Popen double for deterministic cancellation unit tests."""
+
+    def __init__(self, *, returncode: int | None = None, ignore_terminate: bool = False) -> None:
+        self.pid = 99999
+        self.returncode = returncode
+        self.stdout = iter(())
+        self.terminated = False
+        self.killed = False
+        self.wait_calls: list[float | None] = []
+        self._ignore_terminate = ignore_terminate
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if not self._ignore_terminate:
+            self.returncode = -15
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_calls.append(timeout)
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0.0)
+        return self.returncode
+
+
+def test_subprocess_runner_cancel_before_start_does_not_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from p_accept.gui.runner import SubprocessRunner
+
+    spawned: list[Any] = []
+
+    def _forbid_popen(*args: Any, **kwargs: Any) -> Any:
+        spawned.append(args)
+        raise AssertionError("Popen should not be called after cancel")
+
+    monkeypatch.setattr(subprocess, "Popen", _forbid_popen)
+    runner = SubprocessRunner(
+        ["evaluate"],
+        progress_file=tmp_path / "progress.jsonl",
+        on_line=lambda _line: None,
+        on_exit=lambda _rc, _out: None,
+    )
+    runner.cancel()
+    runner.start()
+    assert spawned == []
+    assert runner.cancelled is True
+
+
+def test_subprocess_runner_cancel_during_popen_terminates_without_orphan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from p_accept.gui.runner import SubprocessRunner
+
+    in_popen = threading.Event()
+    release_popen = threading.Event()
+    spawned_procs: list[subprocess.Popen[str]] = []
+    real_popen = subprocess.Popen
+
+    def _delayed_popen(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.Popen[str]:
+        assert kwargs.get("stdin") is subprocess.DEVNULL
+        proc = real_popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=kwargs["stdin"],
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+            text=True,
+            start_new_session=kwargs.get("start_new_session", False),
+        )
+        spawned_procs.append(proc)
+        in_popen.set()
+        release_popen.wait(timeout=5.0)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", _delayed_popen)
+    exits: list[int] = []
+    runner = SubprocessRunner(
+        ["evaluate"],
+        progress_file=tmp_path / "progress.jsonl",
+        on_line=lambda _line: None,
+        on_exit=lambda rc, _out: exits.append(rc),
+    )
+    start_thread = threading.Thread(target=runner.start, daemon=True)
+    start_thread.start()
+    assert in_popen.wait(timeout=5.0)
+    runner.cancel()
+    release_popen.set()
+    start_thread.join(timeout=5.0)
+
+    assert not start_thread.is_alive()
+    assert len(spawned_procs) == 1
+    assert spawned_procs[0].poll() is not None
+    assert runner._thread is None
+    assert exits == []
+
+
+def test_subprocess_runner_windows_fallback_terminate_and_kill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from p_accept.gui.runner import _terminate_process
+
+    monkeypatch.delattr(os, "killpg", raising=False)
+
+    proc_soft = _FakeProc(returncode=None, ignore_terminate=False)
+    _terminate_process(proc_soft, timeout_s=0.1)  # type: ignore[arg-type]
+    assert proc_soft.terminated is True
+    assert proc_soft.killed is False
+    assert proc_soft.returncode == -15
+
+    proc_hard = _FakeProc(returncode=None, ignore_terminate=True)
+    _terminate_process(proc_hard, timeout_s=0.1)  # type: ignore[arg-type]
+    assert proc_hard.terminated is True
+    assert proc_hard.killed is True
+    assert proc_hard.returncode == -9
+    assert proc_hard.wait_calls[-1] is None
+
+
+def test_subscription_close_unblocks_get_and_shutdown_closes_broker(
+    gui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from p_accept.gui.events import EventBroker
+
+    broker = EventBroker(max_history=8)
+    sub = broker.subscribe("job_sse_close")
+    result: list[Any] = []
+
+    def _wait_get() -> None:
+        result.append(sub.get(timeout=15.0))
+
+    waiter = threading.Thread(target=_wait_get, daemon=True)
+    t0 = time.monotonic()
+    waiter.start()
+    time.sleep(0.05)
+    sub.close()
+    waiter.join(timeout=0.5)
+    elapsed = time.monotonic() - t0
+    assert not waiter.is_alive()
+    assert elapsed < 0.5
+    assert result == [None]
+
+    # Full-queue close also unblocks / returns None cleanly.
+    full_sub = broker.subscribe("job_sse_full")
+    full_sub._queue = type(full_sub._queue)(maxsize=1)
+    full_sub.push({"kind": "log", "seq": 1})
+    full_sub.close()
+    assert full_sub.get(timeout=15.0) is None
+
+    # /api/shutdown must call broker.close_all().
+    ctx = gui_env["ctx"]
+    close_calls: list[str] = []
+    real_close_all = ctx.broker.close_all
+
+    def _recording_close_all() -> None:
+        close_calls.append("closed")
+        real_close_all()
+
+    monkeypatch.setattr(ctx.broker, "close_all", _recording_close_all)
+    monkeypatch.setattr(gui_env["server"], "shutdown", lambda: None)
+
+    status, payload = gui_env["client"].post_json("/api/shutdown", {})
+    assert status == 200
+    assert payload.get("ok") is True
+    assert close_calls == ["closed"]
+    assert ctx.shutdown_event.is_set()

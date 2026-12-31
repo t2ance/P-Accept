@@ -11,14 +11,17 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import math
 import random
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
+from openai import APIStatusError
 
+from p_accept import progress
 from p_accept.blind import _strip_terminal_sections
 from p_accept.calibration import MinMarginalScreener, ScreeningCertificate
 from p_accept.dossier import TechnicalDossier
-from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore
+from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore, ResponseSchemaError
+from p_accept.evaluators.openai_compat import OpenAICompatOfflineEvaluator
 from p_accept.evaluators.subagent import SubagentTasksPending
 from p_accept.rubric import (
     RULER_PROMPT_VERSION,
@@ -1063,7 +1066,9 @@ def _execute_independent_dims(
     if screener is None:
         warmup_tasks = [(s, "overall") for s in perm_specs]
         fanout_tasks = [(s, d) for s in perm_specs for d in other_dims if s["perm_idx"] < _perm_cap(d)]
-        if getattr(evaluator, "supports_kv_cache", True):
+        # v4_1 forks render distinct aspect-isolated prefixes and system prompts, so
+        # there is no shared KV-cache prefix for an overall warmup barrier to populate.
+        if getattr(evaluator, "supports_kv_cache", True) and prompt_version != V41_PROMPT_VERSION:
             warmup_out = _run_batch(warmup_tasks)
             fanout_out = _run_batch(fanout_tasks)
         else:
@@ -2154,6 +2159,41 @@ def should_escalate_v41_stage_c(
     return bool(reasons), reasons
 
 
+def _validated_stage_c(
+    evaluator: BaseOfflineEvaluator,
+    stage: str,
+    system: str,
+    user: str,
+    budget: int,
+    validate: Callable[[dict[str, Any]], dict[str, Any]],
+    step_name: str = "Stage C3 Judge",
+) -> tuple[dict[str, Any], float]:
+    """Validate before checkpointing. API calls share one transport/format retry budget."""
+    try:
+        if isinstance(evaluator, OpenAICompatOfflineEvaluator):
+            resp = evaluator.complete_json(
+                system, user, temperature=0.0, max_tokens=budget, validate=validate, stage=stage,
+            )
+            assert resp.parsed is not None
+            return resp.parsed, resp.latency_s
+        prompt = user
+        for attempt in range(2):
+            resp = evaluator.complete_json(system, prompt, temperature=0.0, max_tokens=budget)
+            try:
+                return validate(resp.parsed or {}), resp.latency_s
+            except ValueError as exc:
+                detail = exc.diagnostic if isinstance(exc, ResponseSchemaError) else "Invalid response schema"
+                if attempt:
+                    raise ValueError(f"{step_name} failed schema validation: {detail}") from None
+                prompt = (
+                    f"{user}\n\n[Schema validation error on previous attempt: {detail} "
+                    "Return valid JSON with all required fields and IDs.]"
+                )
+    except (RuntimeError, ValueError, APIStatusError) as exc:
+        progress.emit_stage(stage, "failed", f"{stage} failed ({type(exc).__name__})")
+        raise
+
+
 def run_direct_pairwise_verification(
     candidate_key: str,
     candidate_blind_text: str,
@@ -2299,12 +2339,22 @@ def run_direct_pairwise_verification(
                         record_template={"model": f"{evaluator.provider}:{evaluator.model}"},
                     )
                     return pk, "", []
-                resp_p = evaluator.complete_json(p_sys, p_usr, temperature=0.0, max_tokens=700)
-                pros_parsed = validate_v41_prosecutor_payload(resp_p.parsed or {})
+                pros_parsed, _ = _validated_stage_c(
+                    evaluator, "stage_c1", p_sys, p_usr, 700, validate_v41_prosecutor_payload,
+                    f"Stage C1 Prosecutor ({pk})",
+                )
                 if checkpoint is not None:
                     checkpoint.put(p_ck, {"paper_key": pk, "parsed": pros_parsed})
 
+            if v41_c1_c2_candidate_only:
+                progress.emit_stage("stage_c1", "completed", "Stage C1 prosecutor charges ready")
+                if not pros_parsed["charges"]:
+                    # Coverage forces resolutions == [] and candidate-only mode discards routing_override.
+                    return pk, "", []
+
             import json as _json
+            # Standard mode overlaps C1 and C2 across different papers.
+            progress.emit_stage("stage_c2", "running", "Verifying charges against manuscript evidence")
             charges_str = _json.dumps(pros_parsed, ensure_ascii=False, indent=2)
             def_ctx = _neutral_defender_context(pk, pbrief, pex)
             d_usr = f"CLAIMS & VISIBILITY CONTEXT:\n{def_ctx}\n\nPROSECUTOR CHARGES:\n{charges_str}\n\nMANUSCRIPT EXCERPT:\n{pex}"
@@ -2312,12 +2362,15 @@ def run_direct_pairwise_verification(
             d_ck = CheckpointStore.make_key("v41_c2_def", d_dig, *CheckpointStore.evaluator_key_parts(evaluator), d_usr_sha)
             def_parsed = None
             expected_cids = {c["charge_id"] for c in pros_parsed["charges"] if c.get("charge_id")}
+
+            def validate_defender(payload: dict[str, Any]) -> dict[str, Any]:
+                return validate_v41_defender_charge_coverage(validate_v41_defender_payload(payload), expected_cids)
+
             if checkpoint is not None:
                 c_d = checkpoint.get(d_ck)
                 if isinstance(c_d, dict) and isinstance(c_d.get("parsed"), dict):
                     try:
-                        cand_def = validate_v41_defender_payload(c_d["parsed"])
-                        def_parsed = validate_v41_defender_charge_coverage(cand_def, expected_cids)
+                        def_parsed = validate_defender(c_d["parsed"])
                     except ValueError:
                         def_parsed = None
             if def_parsed is None:
@@ -2331,9 +2384,9 @@ def run_direct_pairwise_verification(
                         },
                     )
                     return pk, "", []
-                resp_d = evaluator.complete_json(d_sys, d_usr, temperature=0.0, max_tokens=800)
-                def_parsed = validate_v41_defender_payload(resp_d.parsed or {})
-                validate_v41_defender_charge_coverage(def_parsed, expected_cids)
+                def_parsed, _ = _validated_stage_c(
+                    evaluator, "stage_c2", d_sys, d_usr, 800, validate_defender, f"Stage C2 Defender ({pk})",
+                )
                 if checkpoint is not None:
                     checkpoint.put(d_ck, {"paper_key": pk, "parsed": def_parsed})
 
@@ -2380,6 +2433,13 @@ def run_direct_pairwise_verification(
         # withholding the Defender table from C3 Judge so Paper_A/B briefs stay symmetric.
         defender_brief_lookup = {} if v41_c1_c2_candidate_only else {pk: txt for pk, txt, _res in pd_out if txt}
         defender_by_paper = {pk: res_list for pk, _txt, res_list in pd_out}
+        if not v41_c1_c2_candidate_only:
+            progress.emit_stage("stage_c1", "completed", "Stage C1 prosecutor charges ready")
+        if v41_c1_c2_candidate_only and not any(defender_by_paper.values()):
+            progress.emit_stage("stage_c2", "skipped", "No charges to verify")
+        else:
+            progress.emit_stage("stage_c2", "completed", "Stage C2 evidence verification completed")
+        progress.emit_stage("stage_c3", "running", "Running Stage C3 judge comparisons")
 
     # Build individual orientation jobs (2 per anchor if bidirectional, else 1 coin-flipped orientation)
     call_jobs: list[dict[str, Any]] = []
@@ -2427,23 +2487,23 @@ def run_direct_pairwise_verification(
         winner = str(parsed.get("winner", "")).strip().upper()
         if is_v41:
             if "margin_A_minus_B" in parsed:
-                raise ValueError("v4_1 Stage C duel must not include 'margin_A_minus_B'.")
+                raise ResponseSchemaError("v4_1 Stage C duel must not include 'margin_A_minus_B'.")
             if winner not in ("A", "B"):
-                raise ValueError("Invalid winner in v4_1 Stage C duel (expected 'A' or 'B').")
+                raise ResponseSchemaError("Invalid winner in v4_1 Stage C duel (expected 'A' or 'B').")
             for fkey in ("value_comparison", "credibility_comparison", "routing_override_note", "verdict_reason"):
                 fval = parsed.get(fkey)
                 if not isinstance(fval, str) or not fval.strip():
-                    raise ValueError(f"v4_1 Stage C duel missing or empty string field {fkey!r}.")
+                    raise ResponseSchemaError(f"v4_1 Stage C duel missing or empty string field {fkey!r}.")
             return
         if is_binary:
             if "margin_A_minus_B" in parsed:
-                raise ValueError("Scoreless Stage C binary duel must not include 'margin_A_minus_B'.")
+                raise ResponseSchemaError("Scoreless Stage C binary duel must not include 'margin_A_minus_B'.")
             if winner not in ("A", "B"):
-                raise ValueError("Invalid winner in binary Stage C duel (expected 'A' or 'B').")
+                raise ResponseSchemaError("Invalid winner in binary Stage C duel (expected 'A' or 'B').")
             for fkey in ("advocate_A", "advocate_B", "skeptic_A", "skeptic_B", "verdict_reason"):
                 fval = parsed.get(fkey)
                 if not isinstance(fval, str) or not fval.strip():
-                    raise ValueError(f"Binary Stage C duel missing or empty string field {fkey!r}.")
+                    raise ResponseSchemaError(f"Binary Stage C duel missing or empty string field {fkey!r}.")
             return
         margin = parsed.get("margin_A_minus_B")
         if (
@@ -2452,7 +2512,7 @@ def run_direct_pairwise_verification(
             or margin not in (-3, -2, -1, 1, 2, 3)
             or (margin > 0) != (winner == "A")
         ):
-            raise ValueError("Invalid winner or inconsistent pairwise margin.")
+            raise ResponseSchemaError("Invalid winner or inconsistent pairwise margin.")
 
     def _run_one_duel(job: dict[str, Any]) -> tuple[dict[str, Any], float]:
         ck = job["cache_key"]
@@ -2502,27 +2562,12 @@ def run_direct_pairwise_verification(
                 },
             )
             return {}, 0.0
-        last_pw_err: Exception | None = None
-        resp = None
-        parsed: dict[str, Any] = {}
-        for _attempt in range(2):
-            resp = evaluator.complete_json(
-                sys_p,
-                pw_prompt,
-                temperature=0.0,
-                max_tokens=max_tok,
-            )
-            parsed = resp.parsed or {}
-            try:
-                _validate_duel(parsed)
-                last_pw_err = None
-                break
-            except ValueError as exc:
-                last_pw_err = exc
-        if last_pw_err is not None:
-            raise last_pw_err
-        assert resp is not None
-        lat = resp.latency_s
+
+        def validate_judge(payload: dict[str, Any]) -> dict[str, Any]:
+            _validate_duel(payload)
+            return payload
+
+        parsed, lat = _validated_stage_c(evaluator, "stage_c3", sys_p, pw_prompt, max_tok, validate_judge)
         if checkpoint is not None:
             checkpoint.put(
                 ck,

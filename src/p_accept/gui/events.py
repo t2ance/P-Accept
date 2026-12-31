@@ -8,6 +8,8 @@ import queue
 import threading
 from typing import Any
 
+_CLOSE_SENTINEL = object()
+
 
 class Subscription:
     """Non-blocking bounded subscriber handle for a single job's event stream."""
@@ -22,7 +24,7 @@ class Subscription:
     ) -> None:
         self.job_id = job_id
         self.truncated = truncated
-        self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=maxsize)
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=maxsize)
         self._closed = threading.Event()
         self._on_close = on_close
         self.dropped = 0
@@ -49,15 +51,29 @@ class Subscription:
         if self._closed.is_set() and self._queue.empty():
             return None
         try:
-            return self._queue.get(timeout=timeout)
+            event = self._queue.get(timeout=timeout)
         except queue.Empty:
             return None
+        if event is _CLOSE_SENTINEL:
+            return None
+        return event
 
     def close(self) -> None:
-        """Mark closed and detach from the owning broker."""
+        """Mark closed, wake blocked consumers, and detach from the owning broker."""
         if self._closed.is_set():
             return
         self._closed.set()
+        try:
+            self._queue.put_nowait(_CLOSE_SENTINEL)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(_CLOSE_SENTINEL)
+            except queue.Full:
+                pass
         if callable(self._on_close):
             self._on_close(self)
 

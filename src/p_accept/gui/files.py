@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -16,10 +17,10 @@ from p_accept.blind import (
     RawPaper,
     blind_paper,
     blind_pdf_file,
-    count_main_body_pages_from_pages,
     render_blind_page_montages,
 )
 from p_accept.gui.contracts import GuiError
+from p_accept.gui.pdf import main_body_page_count
 from p_accept.gui.security import SecurityPolicy
 
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
@@ -42,25 +43,16 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CHUNK_SIZE = 64 * 1024
 
 
-def _sanitize_filename(raw_name: str) -> str:
-    base = Path(raw_name or "upload.pdf").name
-    cleaned = _SAFE_NAME_RE.sub("_", base).strip("._")
-    if not cleaned:
-        return "upload.pdf"
-    return cleaned[:140]
-
-
 def _quick_pdf_stats(path: Path) -> tuple[int | None, int | None]:
     if path.suffix.lower() != ".pdf" or not path.is_file():
         return None, None
+    pages = None
     try:
         with pymupdf.open(str(path)) as doc:
             pages = len(doc)
-            texts = [doc[i].get_text("text") or "" for i in range(pages)]
-        main_body = count_main_body_pages_from_pages(texts) if texts else 0
-        return pages, (main_body if main_body > 0 else pages)
+        return pages, main_body_page_count(path)
     except (RuntimeError, ValueError, OSError):
-        return None, None
+        return pages, None
 
 
 class FileRegistry:
@@ -103,8 +95,8 @@ class FileRegistry:
         """Stream an uploaded file atomically into workspace storage (max 100 MiB)."""
         if role not in {"candidate", "ref", "report_json"}:
             raise GuiError(400, "INVALID_ROLE", f"Upload role {role!r} is not supported.", field="role")
-        safe_name = _sanitize_filename(filename)
-        ext = Path(safe_name).suffix.lower()
+        name = Path(filename.replace("\\", "/"))
+        ext = name.suffix.lower()
         if ext not in ALLOWED_UPLOAD_EXTS:
             raise GuiError(
                 415,
@@ -121,14 +113,13 @@ class FileRegistry:
         if content_length > MAX_UPLOAD_BYTES:
             raise GuiError(413, "UPLOAD_TOO_LARGE", f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB limit.")
 
+        # Validate the original suffix before sanitizing and shortening only the stem.
+        stem = re.sub(r"[^\w.-]+", "_", name.stem).strip("._") or "upload"
+        safe_name = stem[: 140 - len(ext)] + ext
         if role == "ref":
             return self._save_ref_upload(safe_name, stream, content_length, pool_id=pool_id)
 
-        target_dir = self._uploads_dir / role
-        target_dir.mkdir(parents=True, exist_ok=True)
-        unique_name = f"{secrets.token_hex(4)}_{safe_name}"
-        dest = target_dir / unique_name
-        self._write_stream_atomic(stream, content_length, dest)
+        dest = self._write_stream_atomic(stream, content_length, self._uploads_dir / role, safe_name)
         record = self._store_path(dest, role=role, inspect_pdf=(ext == ".pdf"), display_name=safe_name)
         return record
 
@@ -252,10 +243,8 @@ class FileRegistry:
             pool_dir.relative_to(self._pools_dir)
         except ValueError as exc:
             raise GuiError(400, "INVALID_POOL_ID", "Invalid reference pool ID.", field="pool_id") from exc
-        pool_dir.mkdir(parents=True, exist_ok=True)
-        dest = pool_dir / safe_name
-        self._write_stream_atomic(stream, content_length, dest)
-        file_rec = self._store_path(dest, role="ref", inspect_pdf=True)
+        dest = self._write_stream_atomic(stream, content_length, pool_dir, safe_name, is_ref=True)
+        file_rec = self._store_path(dest, role="ref", inspect_pdf=True, display_name=safe_name)
         pool_rec = self._store_path(pool_dir, role="refs_dir", inspect_pdf=False)
         with self._lock:
             self._pools[eff_pool] = pool_rec["id"]
@@ -266,13 +255,17 @@ class FileRegistry:
             "pdf_count": pool_rec["pdf_count"],
         }
 
-    def _write_stream_atomic(self, stream: BinaryIO, content_length: int, dest: Path) -> None:
-        dest.parent.mkdir(parents=True, exist_ok=True)
+    def _write_stream_atomic(
+        self, stream: BinaryIO, content_length: int, directory: Path, name: str, *, is_ref: bool = False,
+    ) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        # Distinguish same-named papers while keeping retries of the same reference idempotent.
+        digest = hashlib.sha256(name.encode() + b"\0") if is_ref else None
         remaining = content_length if content_length > 0 else MAX_UPLOAD_BYTES + 1
         total = 0
         tmp_path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as tmp:
+            with tempfile.NamedTemporaryFile(dir=directory, suffix=".part", delete=False) as tmp:
                 tmp_path = Path(tmp.name)
                 while remaining > 0:
                     chunk = stream.read(min(_CHUNK_SIZE, remaining))
@@ -286,11 +279,17 @@ class FileRegistry:
                             f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB limit.",
                         )
                     tmp.write(chunk)
+                    if digest is not None:
+                        digest.update(chunk)
                     remaining -= len(chunk)
             if total == 0:
                 raise GuiError(400, "EMPTY_UPLOAD", "Uploaded file is empty.")
+            # Keep the on-disk name safe for the HTTP Content-Disposition header.
+            prefix = digest.hexdigest()[:16] if digest is not None else secrets.token_hex(4)
+            dest = directory / f"{prefix}_{_SAFE_NAME_RE.sub('_', name)}"
             os.replace(tmp_path, dest)
             tmp_path = None
+            return dest
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)

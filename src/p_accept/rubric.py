@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 from typing import Any, Callable
 
-from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore
+from p_accept.evaluators.base import BaseOfflineEvaluator, CheckpointStore, ResponseSchemaError, effective_vision_support
 from p_accept.resources import bundled_path
 
 RUBRIC_PROMPT_VERSION = "v4_rubric"
@@ -74,7 +74,7 @@ def _normalize_v41_gap_impact(raw_imp: Any, status: str, *, ctx: str) -> str:
         return "none" if status in _V41_ZERO_IMPACT_STATUSES else "undetermined"
     imp = str(raw_imp).strip().lower()
     if imp not in V41_GAP_IMPACTS:
-        raise ValueError(f"{ctx} invalid impact {imp!r}.")
+        raise ResponseSchemaError(f"{ctx} invalid impact", f" {imp!r}.")
     if status in _V41_ZERO_IMPACT_STATUSES:
         return "none"
     if status in {"unsupported", "scope_limited"} and imp == "thesis_fatal":
@@ -1087,8 +1087,9 @@ def _prepare_rubric_cache_context(
     paper_text: str,
     evaluator: BaseOfflineEvaluator,
     image_paths: list[str | Path] | None,
+    checkpoint: CheckpointStore | None = None,
 ) -> _RubricCacheContext:
-    eval_supports_vision = bool(getattr(evaluator, "supports_vision", True))
+    eval_supports_vision = effective_vision_support(evaluator, checkpoint)
     eff_images: list[str | Path] | None = (
         [p for p in image_paths if Path(p).exists()] if (image_paths and eval_supports_vision) else None
     )
@@ -1139,7 +1140,7 @@ def evaluate_paper_rubric(
     Returns ``None`` when ``evaluator.is_host_subagent`` is True and a wave task was queued
     into ``evaluator`` (callers should raise ``SubagentTasksPending`` after queueing all jobs).
     """
-    ctx = _prepare_rubric_cache_context(paper_text, evaluator, image_paths)
+    ctx = _prepare_rubric_cache_context(paper_text, evaluator, image_paths, checkpoint)
     model_label = f"{evaluator.provider}:{evaluator.model}"
     loaded = _load_cached_unified_rubric(checkpoint, ctx.cache_key, ctx.use_vision)
     if loaded is None:
@@ -1162,6 +1163,8 @@ def evaluate_paper_rubric(
             rubric_data, prompt_tokens, completion_tokens, latency_s, vision_used = loaded
             store_meta = RubricCallMeta(paper_key, model_label, prompt_tokens, completion_tokens, latency_s, vision_used)
             _store_cached_unified_rubric(checkpoint, ctx, store_meta, rubric_data)
+            if ctx.use_vision and not vision_used:
+                checkpoint.mark_vision_unsupported(evaluator)
 
     rubric_data, prompt_tokens, completion_tokens, latency_s, vision_used = loaded
     result_meta = RubricCallMeta(
@@ -1178,7 +1181,7 @@ def evaluate_paper_rubric(
 def _req_str(obj: dict[str, Any], key: str, *, ctx: str) -> str:
     val = obj.get(key)
     if not isinstance(val, str) or not val.strip():
-        raise ValueError(f"{ctx} missing or empty required string field {key!r}.")
+        raise ResponseSchemaError(f"{ctx} missing or empty required string field {key!r}.")
     return val.strip()
 
 
@@ -1373,7 +1376,7 @@ def evaluate_paper_ruler(
     image_paths: list[str | Path] | None = None,
 ) -> dict[str, Any] | None:
     """Run scoreless v4_ruler Stage A forensic audit + routing lock on one blind manuscript."""
-    eval_supports_vision = bool(getattr(evaluator, "supports_vision", True))
+    eval_supports_vision = effective_vision_support(evaluator, checkpoint)
     eff_images: list[str | Path] | None = (
         [p for p in image_paths if Path(p).exists()] if (image_paths and eval_supports_vision) else None
     )
@@ -1420,7 +1423,8 @@ def evaluate_paper_ruler(
         loaded = _run_validated_step(req, evaluator, validate_ruler_stage_a_payload, "ruler_stage_a")
         if checkpoint is not None:
             ruler_data, pt, ct, lat, actual_vis = loaded
-            save_ck = txt_cache_key if (use_vision and not actual_vis) else cache_key
+            fallback_to_text = use_vision and not actual_vis
+            save_ck = txt_cache_key if fallback_to_text else cache_key
             checkpoint.put(
                 save_ck,
                 {
@@ -1433,6 +1437,8 @@ def evaluate_paper_ruler(
                     "vision_used": actual_vis,
                 },
             )
+            if fallback_to_text:
+                checkpoint.mark_vision_unsupported(evaluator)
 
     ruler_data, pt, ct, lat, actual_vis = loaded
     return {
@@ -1767,19 +1773,19 @@ def validate_v41_dossier_payload(dossier: Any) -> dict[str, Any]:
 def validate_v41_prosecutor_payload(parsed: Any) -> dict[str, Any]:
     """Validate isolated Stage C1 Blind Prosecutor charges."""
     if not isinstance(parsed, dict) or not isinstance(parsed.get("charges"), list):
-        raise ValueError("v4_1 Stage C Prosecutor payload must include 'charges' list.")
+        raise ResponseSchemaError("v4_1 Stage C Prosecutor payload must include 'charges' list.")
     charges: list[dict[str, str]] = []
     seen_charge_ids: set[str] = set()
     for idx, ch in enumerate(parsed["charges"], start=1):
         if not isinstance(ch, dict):
-            raise ValueError("v4_1 Prosecutor charge must be a JSON object.")
+            raise ResponseSchemaError("v4_1 Prosecutor charge must be a JSON object.")
         cid = _req_str(ch, "charge_id", ctx=f"v4_1 charges[{idx}]")
         if cid in seen_charge_ids:
-            raise ValueError(f"v4_1 duplicate prosecutor charge_id {cid!r}.")
+            raise ResponseSchemaError("v4_1 duplicate prosecutor charge_id", f" {cid!r}.")
         seen_charge_ids.add(cid)
         ct = _req_str(ch, "charge_type", ctx=f"v4_1 charges[{idx}]").lower()
         if ct not in V41_CHARGE_TYPES:
-            raise ValueError(f"v4_1 invalid charge_type {ct!r}.")
+            raise ResponseSchemaError("v4_1 invalid charge_type", f" {ct!r}.")
         charges.append(
             {
                 "charge_id": cid,
@@ -1795,19 +1801,19 @@ def validate_v41_prosecutor_payload(parsed: Any) -> dict[str, Any]:
 def validate_v41_defender_payload(parsed: Any) -> dict[str, Any]:
     """Validate isolated Stage C2 Evidence-Bound Defender resolutions."""
     if not isinstance(parsed, dict) or not isinstance(parsed.get("resolutions"), list):
-        raise ValueError("v4_1 Stage C Defender payload must include 'resolutions' list.")
+        raise ResponseSchemaError("v4_1 Stage C Defender payload must include 'resolutions' list.")
     resolutions: list[dict[str, Any]] = []
     seen_charge_ids: set[str] = set()
     for idx, res in enumerate(parsed["resolutions"], start=1):
         if not isinstance(res, dict):
-            raise ValueError("v4_1 Defender resolution must be a JSON object.")
+            raise ResponseSchemaError("v4_1 Defender resolution must be a JSON object.")
         cid = _req_str(res, "charge_id", ctx=f"v4_1 resolutions[{idx}]")
         if cid in seen_charge_ids:
-            raise ValueError(f"v4_1 duplicate defender charge_id {cid!r}.")
+            raise ResponseSchemaError("v4_1 duplicate defender charge_id", f" {cid!r}.")
         seen_charge_ids.add(cid)
         vs = _req_str(res, "verification_status", ctx=f"v4_1 resolutions[{idx}]").lower()
         if vs not in V41_VERIFICATION_STATUSES:
-            raise ValueError(f"v4_1 invalid verification_status {vs!r}.")
+            raise ResponseSchemaError("v4_1 invalid verification_status", f" {vs!r}.")
         imp = _normalize_v41_gap_impact(res.get("impact"), vs, ctx=f"v4_1 resolutions[{idx}]")
         resolutions.append(
             {
@@ -1844,15 +1850,16 @@ def validate_v41_defender_charge_coverage(
     }
     missing = sorted(exp - got)
     extra = sorted(got - exp)
-    if missing and extra:
-        raise ValueError(
-            f"v4_1 Stage C Defender omitted resolution(s) for charge_id(s): {missing} "
-            f"and included unexpected charge_id(s): {extra}"
+    if missing or extra:
+        issues = []
+        if missing:
+            issues.append("omitted resolution(s) for charge_id(s)")
+        if extra:
+            issues.append("included unexpected charge_id(s)")
+        raise ResponseSchemaError(
+            "v4_1 Stage C Defender " + " and ".join(issues),
+            f": missing={missing}, unexpected={extra}",
         )
-    if missing:
-        raise ValueError(f"v4_1 Stage C Defender omitted resolution(s) for charge_id(s): {missing}")
-    if extra:
-        raise ValueError(f"v4_1 Stage C Defender included unexpected charge_id(s): {extra}")
     return def_parsed
 
 
@@ -1866,7 +1873,7 @@ def evaluate_paper_v41(
     visibility_override: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Run scoreless v4_1 Stage A factual skeleton extraction on one blind manuscript."""
-    eval_supports_vision = bool(getattr(evaluator, "supports_vision", True))
+    eval_supports_vision = effective_vision_support(evaluator, checkpoint)
     eff_images: list[str | Path] | None = (
         [p for p in image_paths if Path(p).exists()] if (image_paths and eval_supports_vision) else None
     )
@@ -1931,7 +1938,8 @@ def evaluate_paper_v41(
         loaded = _run_validated_step(req, evaluator, validate_v41_stage_a_payload, "v41_stage_a")
         if checkpoint is not None:
             skeleton_data, pt, ct, lat, actual_vis = loaded
-            save_ck = txt_cache_key if (use_vision and not actual_vis) else cache_key
+            fallback_to_text = use_vision and not actual_vis
+            save_ck = txt_cache_key if fallback_to_text else cache_key
             checkpoint.put(
                 save_ck,
                 {
@@ -1944,6 +1952,8 @@ def evaluate_paper_v41(
                     "vision_used": actual_vis,
                 },
             )
+            if fallback_to_text:
+                checkpoint.mark_vision_unsupported(evaluator)
 
     skeleton_data, pt, ct, lat, actual_vis = loaded
     return {
